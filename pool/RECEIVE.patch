@@ -1,0 +1,888 @@
+diff --git a/pool/src/Main.mo b/pool/src/Main.mo
+index 62a6fc9..d82907d 100644
+--- a/pool/src/Main.mo
++++ b/pool/src/Main.mo
+@@ -46,11 +46,9 @@ import NoteCodec "NoteCodec";
+ import Pir2 "Pir2";
+ import PoseidonTree "PoseidonTree";
+ import ProofGate "ProofGate";
+-import ProofGuardMigration "ProofGuardMigration";
+ import StableBlobSet "StableBlobSet";
+ import StableLog "StableLog";
+ 
+-(with migration = ProofGuardMigration.migrate)
+ persistent actor ZkLedger {
+   public type Result<T> = { #ok : T; #err : Text };
+ 
+@@ -77,6 +75,7 @@ persistent actor ZkLedger {
+     icrc2_transfer_from : shared ICRC2.TransferFromArgs -> async ICRC2.TransferFromResult;
+     icrc1_fee : shared query () -> async Nat;
+     icrc1_decimals : shared query () -> async Nat8;
++    icrc1_balance_of : shared query ICRC2.Account -> async Nat;
+   };
+   // The reply type MUST be the archive-aware one declared below. ICRC2.GetBlocksResult carries only
+   // { log_length; blocks } — no archived_blocks — and Candid silently drops record fields the
+@@ -259,6 +258,51 @@ persistent actor ZkLedger {
+     attempts : Nat;
+     ledger_tip_before : Nat;
+   };
++  /// `claim_receive`'s argument: the note a private-receive address's balance becomes.
++  /// `public_key` is the address's Ed25519 key (32 bytes): the account is the pool's subaccount
++  /// SHA-256("mpv-receive-v1" ‖ public_key), and only the key's self-authenticating principal may
++  /// claim it. `value`, `commitment` and `proof_hex` are a deposit note and its proof, as in `shield`.
++  public type ReceiveClaimArgs = {
++    public_key : Blob;
++    value : Nat64;
++    commitment : Blob;
++    ephemeral_key : Blob;
++    note_ciphertext : Blob;
++    proof_hex : Text;
++    work : ?Blob;
++  };
++  /// One in-flight claim: the ledger move from the receive subaccount into the pool account, and
++  /// the note it becomes. Driven and settled exactly as a pending shield.
++  public type PendingReceive = {
++    intent_id : Blob;
++    caller : Principal;
++    public_key : Blob;
++    output : OutputRecord;
++    value : Nat64;
++    claim_fee : Nat;
++    transfer_args : ICRC2.TransferArg;
++    anchor_before : Blob;
++    root_after : Blob;
++    next_tree : TreeState;
++    base_epoch : Nat;
++    verifier_outcome : Text;
++    attempts : Nat;
++    last_attempt_ns : Nat64;
++    ledger_tip_before : Nat;
++  };
++  public type ReceiveStatus = {
++    /// claims finalized, the value they added to pool_value, and the claim fees they added to revenue
++    claims : Nat;
++    claimed : Nat;
++    claim_fees : Nat;
++    /// what a claim costs now on top of its value: the claim fee and the token ledger's fee
++    claim_fee : Nat;
++    ledger_fee : Nat;
++    pending : ?AtomicityPending;
++    /// a pending claim may be resumed by anyone once this time has passed (ns since the epoch)
++    resume_after_ns : ?Nat64;
++    resume_interval_ns : Nat64;
++  };
+   public type PrepaidDepositArgs = {
+     value : Nat64;
+     from_subaccount : ?Blob;
+@@ -568,6 +612,12 @@ persistent actor ZkLedger {
+   var epoch : Nat = 0;
+   var pending_shield : ?PendingShield = null;
+   var pending_unshield : ?PendingUnshield = null;
++  // The in-flight private-receive claim (claim_receive). At most one of pending_shield,
++  // pending_unshield and pending_receive is set; each new value path refuses while any is.
++  var pending_receive : ?PendingReceive = null;
++  var receive_claims : Nat = 0;
++  var receive_claimed : Nat = 0;
++  var receive_claim_fees : Nat = 0;
+   // ==== prepaid fee balance (single switch, default OFF) ====
+   // OFF: byte-identical legacy — no prepaid state is read on any path, deposits reject, and
+   // the transfer path carries zero fee logic. ON with rate 0: mechanism armed but free.
+@@ -933,6 +983,8 @@ persistent actor ZkLedger {
+   StableLog.ensureInit(claim_log);
+ 
+   func noteCount() : Nat { StableLog.size(note_log) };
++  /// A token mutation is in flight: a shield, an unshield or a private-receive claim.
++  func tokenMutationPending() : Bool { pending_shield != null or pending_unshield != null or pending_receive != null };
+   func rootCount() : Nat { StableBlobSet.size(historical_roots) };
+   func nullifierCount() : Nat { StableBlobSet.size(spent_nullifiers) };
+   func completedShieldCount() : Nat { StableBlobSet.size(completed_shield_intents) };
+@@ -1439,7 +1491,8 @@ persistent actor ZkLedger {
+       case null {};
+     };
+     if (tokenConfigured() and administrator == null) return #err("stable-state:token-admin");
+-    if (pending_shield != null and pending_unshield != null) {
++    let pendings = (if (pending_shield != null) 1 else 0) + (if (pending_unshield != null) 1 else 0) + (if (pending_receive != null) 1 else 0);
++    if (pendings > 1) {
+       return #err("stable-state:multiple-pending-token-mutations");
+     };
+     switch (pending_shield) {
+@@ -1531,6 +1584,42 @@ persistent actor ZkLedger {
+         if (pending_unshield_protocol_fee != 0) return #err("stable-state:orphan-unshield-protocol-fee");
+       };
+     };
++    switch (pending_receive) {
++      case (?pending) {
++        if (not tokenConfigured()) return #err("stable-state:pending-receive-token-unconfigured");
++        if (not fieldSized(pending.intent_id) or
++            StableBlobSet.contains(completed_shield_intents, pending.intent_id)) {
++          return #err("stable-state:pending-receive-intent");
++        };
++        if (pending.public_key.size() != RECEIVE_KEY_LEN or not Principal.equal(pending.caller, receiveKeyPrincipal(pending.public_key))) {
++          return #err("stable-state:pending-receive-key");
++        };
++        switch (validateOutput(pending.output)) {
++          case (?_) return #err("stable-state:pending-receive-output");
++          case null {};
++        };
++        if (pending.base_epoch != epoch or pending.anchor_before != note_root) {
++          return #err("stable-state:pending-receive-epoch");
++        };
++        if (pending.next_tree.filled.size() != PoseidonTree.FILLED_LEN or
++            pending.next_tree.next_index != Nat64.fromNat(noteCount() + 1)) {
++          return #err("stable-state:pending-receive-tree-position");
++        };
++        switch (hexToBlob(pending.next_tree.root)) {
++          case (?root) { if (root != pending.root_after) return #err("stable-state:pending-receive-root") };
++          case null return #err("stable-state:pending-receive-root-hex");
++        };
++        let transfer = pending.transfer_args;
++        if (transfer.from_subaccount != ?receiveSubaccount(pending.public_key) or
++            not ICRC2.accountsEqual(transfer.to, poolAccount()) or
++            transfer.amount != Nat64.toNat(pending.value) + pending.claim_fee or pending.value == 0 or
++            transfer.fee != ?transparent_ledger_fee or transfer.created_at_time == null or
++            transfer.memo != ?pending.intent_id) {
++          return #err("stable-state:pending-receive-transfer");
++        };
++      };
++      case null {};
++    };
+     #ok(())
+   };
+ 
+@@ -2253,7 +2342,7 @@ persistent actor ZkLedger {
+     if (not isAdministrator(caller)) return #err("REJECT:not-administrator");
+     if (not configured()) return #err("REJECT:unconfigured");
+     // No repair while a settlement could be relying on the current anchor.
+-    if (pending_shield != null or pending_unshield != null) return #err("REJECT:pending-in-flight");
++    if (tokenMutationPending()) return #err("REJECT:pending-in-flight");
+ 
+     // Refuse on a healthy pool, verified against stored values rather than the flag.
+     let live = currentTree();
+@@ -2803,6 +2892,14 @@ persistent actor ZkLedger {
+       };
+       case null {};
+     };
++    switch (pending_receive) {
++      case (?p) {
++        switch (PoseidonTree.parseFieldElement(blobToHex(p.output.commitment))) {
++          case (?_) {}; case null List.add(offenders, "receive-commitment:" # blobToHex(p.output.commitment));
++        };
++      };
++      case null {};
++    };
+     state_quarantine_values := List.toArray(offenders);
+     state_quarantine := state_quarantine_values.size() > 0;
+     switch (validateStableStateBounded()) {
+@@ -3318,7 +3415,7 @@ persistent actor ZkLedger {
+     if (not isAdministrator(caller)) return #err("REJECT:not-administrator");
+     if (not configured()) return #err("REJECT:unconfigured");
+     if (vk_frozen_anchor != null) return #err("REJECT:vk-frozen");
+-    if (pending_shield != null or pending_unshield != null) return #err("REJECT:pending-token-mutation");
++    if (tokenMutationPending()) return #err("REJECT:pending-token-mutation");
+     if (transfer_vk_hex != expectedOldTransferVkHex) return #err("REJECT:transfer-vk-precondition");
+     if (deposit_vk_hex != expectedOldDepositVkHex) return #err("REJECT:deposit-vk-precondition");
+     if (newTransferVkHex.size() == 0 or newDepositVkHex.size() == 0) return #err("REJECT:empty-vk");
+@@ -3389,7 +3486,7 @@ persistent actor ZkLedger {
+       if (PoseidonTree.hexToNat(state.root) == null) return #err("REJECT:root-field");
+       ignore frontierZeros();
+     } else {
+-      if (pending_shield != null or pending_unshield != null) {
++      if (tokenMutationPending()) {
+         return #err("REJECT:pending-token-mutation");
+       };
+       if (tree_oracle_id == null) return #err("REJECT:no-tree-oracle");
+@@ -3405,7 +3502,7 @@ persistent actor ZkLedger {
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+     if (not isAdministrator(caller)) return #err("REJECT:not-administrator");
+     if (not configured()) return #err("REJECT:unconfigured");
+-    if (pending_shield != null or pending_unshield != null) {
++    if (tokenMutationPending()) {
+       return #err("REJECT:pending-token-mutation");
+     };
+     switch (oracle) {
+@@ -3435,7 +3532,7 @@ persistent actor ZkLedger {
+     if (not isAdministrator(caller)) return #err("REJECT:not-administrator");
+     if (token_configuring) return #err("REJECT:token-configuration-in-progress");
+     if (tokenConfigured()) return #err("REJECT:token-already-configured");
+-    if (noteCount() != 0 or pool_value != 0 or pending_shield != null or pending_unshield != null) {
++    if (noteCount() != 0 or pool_value != 0 or tokenMutationPending()) {
+       return #err("REJECT:token-configuration-after-state");
+     };
+     switch (poolSubaccount) {
+@@ -3456,7 +3553,7 @@ persistent actor ZkLedger {
+       token_configuring := false;
+       return #err("REJECT:token-decimals:" # Nat8.toText(metadata.1));
+     };
+-    if (tokenConfigured() or noteCount() != 0 or pool_value != 0 or pending_shield != null or pending_unshield != null) {
++    if (tokenConfigured() or noteCount() != 0 or pool_value != 0 or tokenMutationPending()) {
+       token_configuring := false;
+       return #err("REJECT:token-configuration-race");
+     };
+@@ -3469,7 +3566,7 @@ persistent actor ZkLedger {
+         token_configuring := false;
+         return #err("REJECT:icp-query-blocks:" # Error.message(error));
+       };
+-      if (tokenConfigured() or noteCount() != 0 or pool_value != 0 or pending_shield != null or pending_unshield != null) {
++      if (tokenConfigured() or noteCount() != 0 or pool_value != 0 or tokenMutationPending()) {
+         token_configuring := false;
+         return #err("REJECT:token-configuration-race");
+       };
+@@ -4554,7 +4651,7 @@ persistent actor ZkLedger {
+     if (state_quarantine) return mutation("REJECT:state-quarantined", "NOT_CALLED");
+     if (not tree_frontier_enabled) return mutation("REJECT:frontier-disabled", "NOT_CALLED");
+     if (not tokenConfigured()) return mutation("REJECT:token-unconfigured", "NOT_CALLED");
+-    if (pending_shield != null or pending_unshield != null) {
++    if (tokenMutationPending()) {
+       return mutation("REJECT:pending-token-mutation", "NOT_CALLED");
+     };
+     if (not fieldSized(args.commitment)) return mutation("REJECT:commitment-length", "NOT_CALLED");
+@@ -4637,7 +4734,7 @@ persistent actor ZkLedger {
+         }
+       };
+     };
+-    if (pending_shield != null or pending_unshield != null or epoch != startEpoch) {
++    if (tokenMutationPending() or epoch != startEpoch) {
+       return mutation("REJECT:state-changed", verdict);
+     };
+     let next = switch (parseTransition(transition)) {
+@@ -4668,7 +4765,7 @@ persistent actor ZkLedger {
+     } catch (error) {
+       return mutation("REJECT:ledger-tip-call:" # Error.message(error), verdict);
+     };
+-    if (pending_shield != null or pending_unshield != null or epoch != startEpoch) {
++    if (tokenMutationPending() or epoch != startEpoch) {
+       return mutation("REJECT:state-changed", verdict);
+     };
+     pending_shield := ?{
+@@ -4720,6 +4817,434 @@ persistent actor ZkLedger {
+     await drivePendingShield(pending.intent_id, trapAfterToken, true)
+   };
+ 
++  // ==================== private receive (claim_receive) ====================
++  //
++  // A receive address is the pool's own subaccount SHA-256("mpv-receive-v1" ‖ pk), where pk is a
++  // one-time Ed25519 key the person's app derives from their seed. Anyone pays it by a plain
++  // transfer. The key's holder turns the balance into a note: the pool reads the balance, checks
++  // the deposit proof over (commitment, value) with the deposit key `shield` uses, and moves
++  // value + claim fee from the subaccount into the pool account and appends the note in one intent,
++  // settled exactly as a shield (pending, the token block observed or found by memo, finalize).
++  //
++  // Who chooses the note: only the self-authenticating principal of pk may call, so the IC's ingress
++  // signature by the key (over the whole argument) is the authorization. No canister can be that
++  // principal, so a claim is always on the proof gate's free path.
++  //
++  // Books: a receive subaccount is not the pool account and is counted nowhere until claimed. A
++  // claim adds value to pool_value and the claim fee to protocol_fee_revenue in the commit that
++  // records the move, so pool account == pool_value + revenue holds after it.
++
++  transient let RECEIVE_KEY_LEN : Nat = 32;
++  /// A pending claim may be resumed by anyone, at most once per interval (the administrator any time).
++  transient let RECEIVE_RESUME_INTERVAL_NS : Nat64 = 30_000_000_000;
++  /// DER SubjectPublicKeyInfo prefix of an Ed25519 key (RFC 8410): the key's 32 bytes follow.
++  transient let ED25519_DER_PREFIX : [Nat8] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
++
++  func receiveSubaccount(publicKey : Blob) : Blob {
++    let d = Sha256.Digest(#sha256);
++    d.writeBlob(Text.encodeUtf8("mpv-receive-v1"));
++    d.writeBlob(publicKey);
++    d.sum()
++  };
++
++  func receiveAccountOf(publicKey : Blob) : ICRC2.Account {
++    { owner = selfPrincipal(); subaccount = ?receiveSubaccount(publicKey) }
++  };
++
++  /// The self-authenticating principal of an Ed25519 key: SHA-224(DER key) ‖ 0x02.
++  func receiveKeyPrincipal(publicKey : Blob) : Principal {
++    let d = Sha256.Digest(#sha224);
++    d.writeArray(ED25519_DER_PREFIX);
++    d.writeBlob(publicKey);
++    Principal.fromBlob(Blob.fromArray(Array.concat<Nat8>(Blob.toArray(d.sum()), [0x02])))
++  };
++
++  func isReceiveKeyHolder(caller : Principal, publicKey : Blob) : Bool {
++    publicKey.size() == RECEIVE_KEY_LEN and Principal.equal(caller, receiveKeyPrincipal(publicKey))
++  };
++
++  /// The claim's idempotency key and ledger memo. Everything that fixes the claim's effect: the
++  /// key (so the address), the value, the note, the token and the pool account. Domain-separated
++  /// from shield intents, with which it shares the completed-deposit set.
++  func receiveIntentId(args : ReceiveClaimArgs) : Blob {
++    let entries = List.empty<(Text, ICRC3.Value)>();
++    List.add(entries, ("domain", #Text("mpv-receive-claim/v1")));
++    List.add(entries, ("public_key", #Blob(args.public_key)));
++    List.add(entries, ("value", #Nat(Nat64.toNat(args.value))));
++    List.add(entries, ("commitment", #Blob(args.commitment)));
++    List.add(entries, ("ephemeral_key", #Blob(args.ephemeral_key)));
++    List.add(entries, ("note_ciphertext", #Blob(args.note_ciphertext)));
++    switch (token_ledger_id) {
++      case (?id) List.add(entries, ("token_ledger", #Blob(Principal.toBlob(id))));
++      case null {};
++    };
++    List.add(entries, ("pool_owner", #Blob(Principal.toBlob(selfPrincipal()))));
++    switch (pool_subaccount) {
++      case (?value) List.add(entries, ("pool_subaccount", #Blob(value)));
++      case null {};
++    };
++    ICRC3.hashValue(#Map(List.toArray(entries)))
++  };
++
++  /// What a claim costs on top of its value, besides the ledger's fee: the protocol's flat send fee.
++  func receiveClaimFee() : Nat { protocol_send_fee };
++
++  func pendingReceiveById(intentId : Blob) : ?PendingReceive {
++    switch (pending_receive) {
++      case (?pending) { if (Blob.equal(pending.intent_id, intentId)) ?pending else null };
++      case null null;
++    }
++  };
++
++  func finalizeReceive(intentId : Blob) : MutationResult {
++    if (StableBlobSet.contains(completed_shield_intents, intentId)) {
++      return mutation("ACCEPT:already-finalized", "ACCEPT");
++    };
++    let pending = switch (pendingReceiveById(intentId)) {
++      case (?value) value;
++      case null return mutation("REJECT:pending-receive-changed", "NOT_CALLED");
++    };
++    if (epoch != pending.base_epoch or note_root != pending.anchor_before) {
++      return mutation("REJECT:pending-receive-epoch", pending.verifier_outcome);
++    };
++    // No await after this point; the token block is observed. The transition is re-derived from
++    // the local tree as in finalizeShield, and a mismatch leaves the intent pending.
++    if (not tree_frontier_enabled) {
++      return mutation("REJECT:finalize-frontier-disabled", pending.verifier_outcome);
++    };
++    switch (frontierAppend(currentTree(), [blobToHex(pending.output.commitment)])) {
++      case (#err(message)) return mutation(message, pending.verifier_outcome);
++      case (#ok(local)) {
++        if (local.root != blobToHex(pending.root_after)) {
++          finalize_frontier_mismatch_count += 1;
++          finalize_frontier_mismatch_last := ?intentId;
++          return mutation("REJECT:finalize-frontier-mismatch", pending.verifier_outcome);
++        };
++      };
++    };
++    tree_state := ?pending.next_tree;
++    note_root := pending.root_after;
++    addRoot(pending.root_after);
++    appendBlock(pending.output, [], pending.anchor_before, pending.root_after, #shield);
++    pool_value += Nat64.toNat(pending.value);
++    protocol_fee_revenue += pending.claim_fee;
++    epoch += 1;
++    switch (StableBlobSet.put(completed_shield_intents, intentId)) {
++      case (#ok(true)) {
++        shields_put_counter += 1;
++        shields_fold_digest := xorFold(shields_fold_digest, intentId);
++      };
++      case (#ok(false)) Runtime.trap("stable-state:completed-receive-duplicate");
++      case (#err(message)) Runtime.trap(message);
++    };
++    receive_claims += 1;
++    receive_claimed += Nat64.toNat(pending.value);
++    receive_claim_fees += pending.claim_fee;
++    pending_receive := null;
++    refreshCertification();
++    mutation("ACCEPT", pending.verifier_outcome)
++  };
++
++  func reconcileReceiveBlock(pending : PendingReceive) : async ReconcileResult {
++    await reconcileTokenBlock(
++      pending.ledger_tip_before,
++      pending.intent_id,
++      func(block : TokenBlock) : Bool { tokenMatchesTransfer(block, pending.transfer_args) },
++    )
++  };
++
++  /// After the token log was searched for the claim's move and it was found: finalize, unless
++  /// the state moved on.
++  func receiveFoundFinalize(intentId : Blob, pending : PendingReceive) : MutationResult {
++    switch (pendingReceiveById(intentId)) {
++      case (?current) {
++        if (epoch != current.base_epoch or note_root != current.anchor_before) {
++          return mutation("REJECT:pending-receive-epoch", current.verifier_outcome);
++        };
++        finalizeReceive(intentId)
++      };
++      case null {
++        if (StableBlobSet.contains(completed_shield_intents, intentId)) {
++          return mutation("ACCEPT:already-finalized", "ACCEPT");
++        };
++        mutation("REJECT:pending-receive-changed", pending.verifier_outcome)
++      };
++    }
++  };
++
++  func drivePendingReceive(intentId : Blob, trapAfterToken : Bool, reconcileFirst : Bool) : async MutationResult {
++    let pending = switch (pendingReceiveById(intentId)) {
++      case (?value) value;
++      case null return mutation("REJECT:pending-receive-changed", "NOT_CALLED");
++    };
++    // ICP log: inside the deduplication window the resend below is the recovery (see shield).
++    if (reconcileFirst and not icpResendIsDeduplicated(pending.transfer_args.created_at_time)) {
++      switch (await reconcileReceiveBlock(pending)) {
++        case (#found(_)) return receiveFoundFinalize(intentId, pending);
++        case (#error(message)) return mutation("PENDING:receive-reconcile-scan:" # message, pending.verifier_outcome);
++        case (#absent) {};
++      };
++    };
++    let response = try {
++      await tokenActor().icrc1_transfer(pending.transfer_args)
++    } catch (error) {
++      return mutation("PENDING:receive-token-call:" # Error.message(error), "CALL_FAILED");
++    };
++    let blockIndex = switch (response) {
++      case (#Ok(index)) index;
++      case (#Err(#Duplicate({ duplicate_of }))) duplicate_of;
++      case (#Err(error)) {
++        if (directDeterministicNoEffectError(error) and pendingReceiveById(intentId) != null) {
++          // Nothing moved: the claim is dropped and the balance stays in the receive address.
++          pending_receive := null;
++          return mutation("REJECT:receive-token:" # directTokenErrorName(error) # ":no-effect", pending.verifier_outcome);
++        };
++        if (directRequiresLogSettlement(error) and pendingReceiveById(intentId) != null) {
++          switch (await reconcileReceiveBlock(pending)) {
++            case (#found(_)) return receiveFoundFinalize(intentId, pending);
++            case (#error(message)) return mutation("PENDING:receive-reconcile-scan:" # message, pending.verifier_outcome);
++            case (#absent) {
++              if (pendingReceiveById(intentId) == null) {
++                return mutation("REJECT:pending-receive-changed", pending.verifier_outcome);
++              };
++              pending_receive := null;
++              return mutation("REJECT:receive-token:" # directTokenErrorName(error) # ":absent", pending.verifier_outcome);
++            };
++          };
++        };
++        return mutation("PENDING:receive-token:" # directTokenErrorName(error), pending.verifier_outcome);
++      };
++    };
++    if (trapAfterToken) Runtime.trap("TEST_ONLY:fail-after-token-before-receive-finalize");
++    let observed = switch (await fetchTokenBlock(blockIndex)) {
++      case (#found(value)) value;
++      case (#absent) return mutation("PENDING:receive-token-block-absent", pending.verifier_outcome);
++      case (#error(message)) return mutation("PENDING:receive-token-block-call:" # message, pending.verifier_outcome);
++    };
++    let current = switch (pendingReceiveById(intentId)) {
++      case (?value) value;
++      case null {
++        if (StableBlobSet.contains(completed_shield_intents, intentId)) {
++          return mutation("ACCEPT:already-finalized", "ACCEPT");
++        };
++        return mutation("REJECT:pending-receive-changed", pending.verifier_outcome);
++      };
++    };
++    if (epoch != current.base_epoch or not tokenMatchesTransfer(observed, current.transfer_args)) {
++      return mutation("PENDING:receive-token-block-mismatch", current.verifier_outcome);
++    };
++    finalizeReceive(intentId)
++  };
++
++  /// Turn the balance of the receive address of `public_key` into the note given. Only the key's
++  /// self-authenticating principal may call. See the section comment above.
++  public shared ({ caller }) func claim_receive(args : ReceiveClaimArgs) : async MutationResult {
++    await seedIntentPublishSalt();
++    switch (guardRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
++    if (not configured()) return mutation("REJECT:unconfigured", "NOT_CALLED");
++    if (state_quarantine) return mutation("REJECT:state-quarantined", "NOT_CALLED");
++    if (not tree_frontier_enabled) return mutation("REJECT:frontier-disabled", "NOT_CALLED");
++    if (not tokenConfigured()) return mutation("REJECT:token-unconfigured", "NOT_CALLED");
++    if (tokenMutationPending()) return mutation("REJECT:pending-token-mutation", "NOT_CALLED");
++    // Caller-sized fields are bounded here, before anything is hashed.
++    if (args.public_key.size() != RECEIVE_KEY_LEN) return mutation("REJECT:receive-key-length", "NOT_CALLED");
++    if (not isReceiveKeyHolder(caller, args.public_key)) return mutation("REJECT:receive-not-key-holder", "NOT_CALLED");
++    if (args.value == 0) return mutation("REJECT:receive-value-zero", "NOT_CALLED");
++    if (not fieldSized(args.commitment)) return mutation("REJECT:commitment-length", "NOT_CALLED");
++    if (args.ephemeral_key.size() == 0 or args.note_ciphertext.size() == 0) {
++      return mutation("REJECT:opaque-record-empty", "NOT_CALLED");
++    };
++    switch (shapeRejection(args.ephemeral_key, args.note_ciphertext)) {
++      case (?e) return mutation(e, "NOT_CALLED");
++      case null {};
++    };
++    if (args.proof_hex.size() != PROOF_HEX_LEN) return mutation("REJECT:proof-length", "NOT_CALLED");
++    switch (args.work) {
++      case (?w) { if (w.size() > ProofGate.MAX_WORK_BYTES) return mutation("REJECT:work", "NOT_CALLED") };
++      case null {};
++    };
++    let intentId = receiveIntentId(args);
++    if (StableBlobSet.contains(completed_shield_intents, intentId)) {
++      return mutation("ACCEPT:already-finalized", "ACCEPT");
++    };
++    let account = receiveAccountOf(args.public_key);
++    let startEpoch = epoch;
++    // The balance first: an unfunded or underfunded address is refused before any proof work.
++    let balance = try {
++      await tokenActor().icrc1_balance_of(account)
++    } catch (error) {
++      return mutation("REJECT:receive-balance-call:" # Error.message(error), "NOT_CALLED");
++    };
++    switch (guardRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
++    if (tokenMutationPending() or epoch != startEpoch) return mutation("REJECT:state-changed", "NOT_CALLED");
++    if (StableBlobSet.contains(completed_shield_intents, intentId)) {
++      return mutation("ACCEPT:already-finalized", "ACCEPT");
++    };
++    let claimFee = receiveClaimFee();
++    let ledgerFee = transparent_ledger_fee;
++    // Below the fees nothing can be claimed: the money stays in the address until more arrives.
++    if (balance < ledgerFee + claimFee + 1) return mutation("REJECT:receive-below-fee", "NOT_CALLED");
++    // Only the pool can move money out of its own subaccount, and only through a claim, which is
++    // exclusive, so the balance can rise but not fall before the move. The ledger checks it again.
++    if (Nat64.toNat(args.value) + claimFee + ledgerFee > balance) return mutation("REJECT:receive-insufficient", "NOT_CALLED");
++    // CONSENSUS-CRITICAL, as in shield (audit F3): the note's value enters the proof only through
++    // nat64Field(args.value), and the ledger move below carries exactly args.value + the claim fee.
++    let inputs = switch (serializePublicInputs([args.commitment, nat64Field(args.value)])) {
++      case (?encoded) encoded;
++      case null return mutation("REJECT:public-input-encoding", "NOT_CALLED");
++    };
++    // The free path only: no canister is a self-authenticating principal.
++    switch (freeGate(ProofGate.receiveDigest(args), args.work)) { case (?e) return mutation(e, "NOT_CALLED"); case null {} };
++    let verdict = verifyShieldProof(args.proof_hex, inputs);
++    if (verdict != "ACCEPT") {
++      recordFailedVerification(verdict, false);
++      return mutation(verdict, verdict);
++    };
++
++    let treeBefore = currentTree();
++    let leaves = [blobToHex(args.commitment)];
++    for (leaf in leaves.vals()) {
++      switch (PoseidonTree.parseFieldElement(leaf)) {
++        case (?_) {};
++        case null return mutation("REJECT:commitment-noncanonical", "NOT_CALLED");
++      };
++    };
++    let localNext = switch (frontierLocalNext(treeBefore, leaves)) {
++      case (#ok(value)) value;
++      case (#err(message)) return mutation(message, verdict);
++    };
++    let transition = switch (localNext) {
++      case (?local) {
++        if (tree_oracle_id == null) {
++          { state = ?local; error = null } : TreeTransition
++        } else {
++          try {
++            await treeActor().append(treeBefore, leaves)
++          } catch (error) {
++            return mutation("REJECT:tree-oracle-call:" # Error.message(error), verdict);
++          }
++        }
++      };
++      case null {
++        try {
++          await treeActor().append(treeBefore, leaves)
++        } catch (error) {
++          return mutation("REJECT:tree-oracle-call:" # Error.message(error), verdict);
++        }
++      };
++    };
++    if (tokenMutationPending() or epoch != startEpoch) {
++      return mutation("REJECT:state-changed", verdict);
++    };
++    let next = switch (parseTransition(transition)) {
++      case (#ok(state)) state;
++      case (#err(message)) return mutation(message, verdict);
++    };
++    switch (frontierCrossCheck(localNext, next, "claim_receive")) {
++      case (?message) return mutation(message, verdict);
++      case null {};
++    };
++    let rootAfter = switch (hexToBlob(next.root)) {
++      case (?root) root;
++      case null return mutation("REJECT:tree-root-hex", verdict);
++    };
++    let transferArgs : ICRC2.TransferArg = {
++      from_subaccount = account.subaccount;
++      to = poolAccount();
++      amount = Nat64.toNat(args.value) + claimFee;
++      fee = ?ledgerFee;
++      memo = ?intentId;
++      created_at_time = ?nowNat64();
++    };
++    let ledgerTip = try {
++      await tokenLogLength()
++    } catch (error) {
++      return mutation("REJECT:ledger-tip-call:" # Error.message(error), verdict);
++    };
++    if (tokenMutationPending() or epoch != startEpoch or transparent_ledger_fee != ledgerFee or receiveClaimFee() != claimFee) {
++      return mutation("REJECT:state-changed", verdict);
++    };
++    pending_receive := ?{
++      intent_id = intentId;
++      caller;
++      public_key = args.public_key;
++      output = {
++        commitment = args.commitment;
++        ephemeral_key = args.ephemeral_key;
++        note_ciphertext = args.note_ciphertext;
++      };
++      value = args.value;
++      claim_fee = claimFee;
++      transfer_args = transferArgs;
++      anchor_before = note_root;
++      root_after = rootAfter;
++      next_tree = next;
++      base_epoch = epoch;
++      verifier_outcome = verdict;
++      attempts = 1;
++      last_attempt_ns = nowNat64();
++      ledger_tip_before = ledgerTip;
++    };
++    let trapAfterToken = test_fail_after_token_once;
++    test_fail_after_token_once := false;
++    await drivePendingReceive(intentId, trapAfterToken, false)
++  };
++
++  /// Drive the pending claim forward: settle its ledger move and finalize its note. Anyone may,
++  /// at most once per RECEIVE_RESUME_INTERVAL_NS; the administrator at any time. The claim's
++  /// effect was fixed when it was created, so whoever resumes it can only finish it.
++  public shared ({ caller }) func resume_receive() : async MutationResult {
++    switch (guardRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
++    let pending = switch (pending_receive) {
++      case (?value) value;
++      case null return mutation("REJECT:no-pending-receive", "NOT_CALLED");
++    };
++    let now = nowNat64();
++    if (not isAdministrator(caller) and now < pending.last_attempt_ns + RECEIVE_RESUME_INTERVAL_NS) {
++      return mutation("PENDING:receive-resume-wait", pending.verifier_outcome);
++    };
++    pending_receive := ?{ pending with attempts = pending.attempts + 1; last_attempt_ns = now };
++    let trapAfterToken = test_fail_after_token_once;
++    test_fail_after_token_once := false;
++    await drivePendingReceive(pending.intent_id, trapAfterToken, true)
++  };
++
++  /// May a non-administrator resume the pending claim now (also what `inspect` reads)?
++  func receiveResumeOpen() : Bool {
++    switch (pending_receive) {
++      case (?p) nowNat64() >= p.last_attempt_ns + RECEIVE_RESUME_INTERVAL_NS;
++      case null false;
++    }
++  };
++
++  public query func receive_status() : async ReceiveStatus {
++    {
++      claims = receive_claims;
++      claimed = receive_claimed;
++      claim_fees = receive_claim_fees;
++      claim_fee = receiveClaimFee();
++      ledger_fee = transparent_ledger_fee;
++      pending = switch (pending_receive) {
++        case null null;
++        case (?p) ?{
++          intent_id = publishedIntentId(p.intent_id);
++          base_epoch = p.base_epoch;
++          attempts = p.attempts;
++          verifier_outcome = p.verifier_outcome;
++          ledger_tip_before = p.ledger_tip_before;
++        };
++      };
++      resume_after_ns = switch (pending_receive) { case (?p) ?(p.last_attempt_ns + RECEIVE_RESUME_INTERVAL_NS); case null null };
++      resume_interval_ns = RECEIVE_RESUME_INTERVAL_NS;
++    }
++  };
++
++  /// The receive account of an Ed25519 key, for a client to check its own derivation.
++  public query func receive_account(public_key : Blob) : async Result<ICRC2.Account> {
++    if (public_key.size() != RECEIVE_KEY_LEN) return #err("REJECT:receive-key-length");
++    #ok(receiveAccountOf(public_key))
++  };
++
+   func pendingUnshieldById(intentId : Blob) : ?PendingUnshield {
+     switch (pending_unshield) {
+       case (?pending) { if (Blob.equal(pending.intent_id, intentId)) ?pending else null };
+@@ -5962,7 +6487,7 @@ persistent actor ZkLedger {
+     if (transfer_statement_version != 2) {
+       return mutation("REJECT:transfer-statement-version", "NOT_CALLED");
+     };
+-    if (pending_shield != null or pending_unshield != null) {
++    if (tokenMutationPending()) {
+       return mutation("REJECT:pending-token-mutation", "NOT_CALLED");
+     };
+     if (not fieldSized(args.anchor) or not fieldSized(args.nullifier_1) or not fieldSized(args.nullifier_2)) {
+@@ -6139,7 +6664,7 @@ persistent actor ZkLedger {
+         }
+       };
+     };
+-    if (pending_shield != null or pending_unshield != null or epoch != startEpoch) {
++    if (tokenMutationPending() or epoch != startEpoch) {
+       return mutation("REJECT:state-changed", verdict);
+     };
+     if (not StableBlobSet.contains(historical_roots, args.anchor)) return mutation("REJECT:unknown-anchor", verdict);
+@@ -6215,7 +6740,7 @@ persistent actor ZkLedger {
+     } catch (error) {
+       return mutation("REJECT:unshield-ledger-tip-call:" # Error.message(error), verdict);
+     };
+-    if (pending_shield != null or pending_unshield != null or epoch != startEpoch) {
++    if (tokenMutationPending() or epoch != startEpoch) {
+       return mutation("REJECT:state-changed", verdict);
+     };
+     if (StableBlobSet.contains(spent_nullifiers, args.nullifier_1) or
+@@ -6345,13 +6870,14 @@ persistent actor ZkLedger {
+   // canister nothing). Calls from canisters never do, which is why every argument a caller sizes
+   // is fixed-width. Refused: a query sent as an update (it would run at this canister's expense);
+   // the self-calls; governance's, an administrator's, controller's or fee collector's method from
+-  // anyone else; any other argument above its method's size; a free shield or transfer that would
+-  // fail the proof gate. The administrator's and governance's own messages are not size-limited.
+-  // Governance's methods are admitted only from the bound governance, which as a canister never
+-  // sends ingress: on the IC they never pass here at all.
++  // anyone else; any other argument above its method's size; a free shield, transfer or claim that
++  // would fail the proof gate; a claim from anyone but its key's principal; a resume of a pending
++  // claim before its interval (resume_receive). The administrator's and governance's own messages
++  // are not size-limited. Governance's methods are admitted only from the bound governance, which as
++  // a canister never sends ingress: on the IC they never pass here at all.
+   //
+   // Sizes: methods with fixed argument types (resume_*, prepaid_fee_*, protocol_fee_sweep,
+-  // protocol_treasury_withdraw) FIXED_ARG_BYTES. shield and confidential_transfer: the largest
++  // protocol_treasury_withdraw) FIXED_ARG_BYTES. shield, confidential_transfer and claim_receive: the largest
+   // value of each field the method accepts (`proof_hex` is exactly PROOF_HEX_LEN characters; with
+   // a note shape set, the opaque fields are its lengths, and with none the unshaped caps), plus
+   // ARG_FRAME_BYTES for Candid's header, type table and length prefixes.
+@@ -6376,6 +6902,11 @@ persistent actor ZkLedger {
+     ARG_FRAME_BYTES + 8 + OPT_BLOB32 + 8 + 32 + 32 + eph + ct + PROOF_HEX_LEN + 1 + ProofGate.MAX_WORK_BYTES
+   };
+ 
++  func receiveArgBytes() : Nat {
++    let (eph, ct) = opaqueLens();
++    ARG_FRAME_BYTES + RECEIVE_KEY_LEN + 8 + 32 + eph + ct + PROOF_HEX_LEN + 1 + ProofGate.MAX_WORK_BYTES
++  };
++
+   func transferArgBytes() : Nat {
+     let (eph, ct) = opaqueLens();
+     let output = 32 + eph + ct;
+@@ -6416,6 +6947,8 @@ persistent actor ZkLedger {
+       #validate_dao_set_proof_guard : Any; #claim_envelopes : Any; #claim_status : Any;
+       #set_claim_envelopes_required : Any; #get_note_shape : Any; #set_note_shape : Any;
+       #confidential_transfer : () -> TransferArgs; #pir_query_lwe : Any;
++      #claim_receive : () -> ReceiveClaimArgs; #resume_receive : Any; #receive_status : Any;
++      #receive_account : Any;
+     };
+   }) : Bool {
+     switch (msg) {
+@@ -6438,6 +6971,11 @@ persistent actor ZkLedger {
+       // ingress carries no cycles, so these are always on the free path
+       case (#shield(f)) { arg.size() <= shieldArgBytes() and (do { let a = f(); freeGateOpen(ProofGate.shieldDigest(a), a.work) }) };
+       case (#confidential_transfer(f)) { arg.size() <= transferArgBytes() and (do { let a = f(); freeGateOpen(ProofGate.transferDigest(a), a.work) }) };
++      // only the key's own principal, which no canister can be, so always the free path
++      case (#claim_receive(f)) {
++        arg.size() <= receiveArgBytes() and (do { let a = f(); isReceiveKeyHolder(caller, a.public_key) and freeGateOpen(ProofGate.receiveDigest(a), a.work) })
++      };
++      case (#resume_receive _) arg.size() <= FIXED_ARG_BYTES and (isAdministrator(caller) or receiveResumeOpen());
+       case _ false;
+     }
+   };
+diff --git a/pool/src/ProofGate.mo b/pool/src/ProofGate.mo
+index 56b429c..cc2c9fb 100644
+--- a/pool/src/ProofGate.mo
++++ b/pool/src/ProofGate.mo
+@@ -140,6 +140,28 @@ module {
+     d.sum()
+   };
+ 
++  public type ReceiveFields = {
++    public_key : Blob;
++    value : Nat64;
++    commitment : Blob;
++    ephemeral_key : Blob;
++    note_ciphertext : Blob;
++    proof_hex : Text;
++  };
++
++  /// Every field of a private-receive claim's argument but `work`, in declaration order.
++  public func receiveDigest(a : ReceiveFields) : Blob {
++    let d = Sha256.Digest(#sha256);
++    text(d, "claim_receive");
++    field(d, a.public_key);
++    u64be(d, a.value);
++    field(d, a.commitment);
++    field(d, a.ephemeral_key);
++    field(d, a.note_ciphertext);
++    text(d, a.proof_hex);
++    d.sum()
++  };
++
+   // ---- the puzzle ----
+ 
+   public func leadingZeroBits(b : Blob) : Nat {
+diff --git a/pool/src/ProofGuardMigration.mo b/pool/src/ProofGuardMigration.mo
+deleted file mode 100644
+index 29f40a2..0000000
+--- a/pool/src/ProofGuardMigration.mo
++++ /dev/null
+@@ -1,16 +0,0 @@
+-/// The upgrade that replaces the forged-proof cool-down with the proof gate (`ProofGate.mo`):
+-/// the cool-down's configuration and its window, count, deadline and trip counter are consumed.
+-/// `forged_failures_total` (failed proof verifications since install) is kept as it is. A later
+-/// upgrade from a module that already has the gate carries no migration.
+-module {
+-  public func migrate(old : {
+-    var forged_guard : { threshold : Nat; window_seconds : Nat; cooldown_seconds : Nat };
+-    var forged_window_start : Int;
+-    var forged_in_window : Nat;
+-    var forged_cooldown_until : Int;
+-    var forged_trips : Nat;
+-  }) : {} {
+-    ignore old;
+-    {}
+-  };
+-};
+diff --git a/pool/test/ProofGateTest.mo b/pool/test/ProofGateTest.mo
+index c0a7c59..448bfe3 100644
+--- a/pool/test/ProofGateTest.mo
++++ b/pool/test/ProofGateTest.mo
+@@ -62,6 +62,17 @@ let selfp = Principal.fromBlob("\DE\AD\00\00\00\00\00\01\01\01");
+ check("work hash = hashlib", hex(G.workHash(G.POOL_DOMAIN, selfp, 0, sd, "\2A")) == "069dbe1a6575a220f93d8e869c322667d847fe8cb9f901049913cea5fa8b5927");
+ check("the domain is bound = hashlib", hex(G.workHash("picp-swap-work/v1", selfp, 0, sd, "\2A")) == "67bac2537b5bd4eed0f1e4b0f401b4b63e7ec1b5a327c6bc8e6a425d567ac650");
+ 
++let receive : G.ReceiveFields = {
++  public_key = fill(32, 0x11);
++  value = 123456;
++  commitment = fill(32, 3);
++  ephemeral_key = fill(32, 4);
++  note_ciphertext = Text.encodeUtf8("ct-one");
++  proof_hex = "abcdef0123";
++};
++let rd = G.receiveDigest(receive);
++check("receive digest = hashlib", hex(rd) == "cab32ede52f66432d8c7812c799044c744531eb76f8aad6b51224459fa76bf00");
++
+ // every field is bound: changing any one changes the digest
+ let shieldVariants : [G.ShieldFields] = [
+   { shield with value = 123457 },
+@@ -91,6 +102,16 @@ let transferVariants : [G.TransferFields] = [
+   { transfer with claim_envelope = ?"" },
+ ];
+ for (v in transferVariants.vals()) check("a changed field changes the transfer digest", not Blob.equal(G.transferDigest(v), td));
++let receiveVariants : [G.ReceiveFields] = [
++  { receive with public_key = fill(32, 0x12) },
++  { receive with value = 123457 },
++  { receive with commitment = fill(32, 2) },
++  { receive with ephemeral_key = fill(32, 5) },
++  { receive with note_ciphertext = Text.encodeUtf8("ct-onf") },
++  { receive with proof_hex = "abcdef0124" },
++];
++for (v in receiveVariants.vals()) check("a changed field changes the receive digest", not Blob.equal(G.receiveDigest(v), rd));
++check("a claim is not a shield", not Blob.equal(rd, sd));
+ // the length prefix separates fields: moving a byte between two fields changes the digest
+ check("field boundaries are bound", not Blob.equal(
+   G.transferDigest({ transfer with output_1 = { transfer.output_1 with note_ciphertext = "ct-on" }; output_2 = { transfer.output_2 with note_ciphertext = "e" } }),
+diff --git a/pool/test/proofgate_mutants.py b/pool/test/proofgate_mutants.py
+index 961599a..7c3e6cd 100644
+--- a/pool/test/proofgate_mutants.py
++++ b/pool/test/proofgate_mutants.py
+@@ -12,7 +12,7 @@ M = [
+     ("length prefix", "public func field(d : Sha256.Digest, b : Blob) { u32be(d, b.size()); d.writeBlob(b) };", "public func field(d : Sha256.Digest, b : Blob) { d.writeBlob(b) };"),
+     ("null subaccount same as present", "switch (b) { case (?v) { u8(d, 1); field(d, v) }; case null u8(d, 0) };", "switch (b) { case (?v) { field(d, v) }; case null {} };"),
+     ("null time same as present", "switch (x) { case (?v) { u8(d, 1); u64be(d, v) }; case null u8(d, 0) };", "switch (x) { case (?v) { u64be(d, v) }; case null {} };"),
+-    ("shield value not bound", "    u64be(d, a.value);\n", ""),
++    ("shield value not bound", "    text(d, \"shield\");\n    u64be(d, a.value);\n", "    text(d, \"shield\");\n"),
+     ("shield nonce not bound", "    field(d, a.client_nonce);\n", ""),
+     ("shield tag not bound", "    text(d, \"shield\");\n", ""),
+     ("transfer nullifier not bound", "    field(d, a.nullifier_2);\n", ""),
+@@ -20,6 +20,9 @@ M = [
+     ("transfer value not bound", "    u64be(d, a.v_pub_out);\n", ""),
+     ("recipient owner not bound", "case (?r) { u8(d, 1); field(d, Principal.toBlob(r.owner)); optField(d, r.subaccount) };", "case (?r) { u8(d, 1); optField(d, r.subaccount) };"),
+     ("envelope not bound", "    optField(d, a.claim_envelope);\n", ""),
++    ("receive key not bound", "    field(d, a.public_key);\n", ""),
++    ("receive value not bound", "    field(d, a.public_key);\n    u64be(d, a.value);\n", "    field(d, a.public_key);\n"),
++    ("receive tag not bound", "    text(d, \"claim_receive\");\n", ""),
+     ("domain not bound", "    text(d, domain);\n", ""),
+     ("canister not bound", "    field(d, Principal.toBlob(self));\n", ""),
+     ("epoch not bound", "    u64be(d, Nat64.fromNat(epoch));\n", ""),

@@ -6,6 +6,8 @@
 #     hashes recorded (the modules of proposals H1 and H2);
 #   - that source with pool/HARDENING.patch reversed as well must rebuild to the live pool module hashes
 #     recorded (the hashes `dfx canister --network ic info <pool id>` reports);
+#   - the hardening source with pool/RECEIVE.patch applied must rebuild to the receive release's module
+#     hashes recorded;
 #   - the pool modules for SWAP_CANISTER_ID must be identical in both copies, and equal the record when it
 #     has a line for that id.
 # Neither this script nor build.sh writes MODULE-HASHES.txt.
@@ -43,14 +45,20 @@ tamper() { # tamper <file> <literal> <replacement>: the literal must occur exact
   sed -i "s/$2/$3/" "$1"
 }
 
-build() { # build <copy>: out/ (swap and pools for $id), out-hardening/ (pools with the swap diff reversed)
-  # and out-upstream/ (pools with both patches reversed)
+build() { # build <copy>: out/ (swap and pools for $id), out-hardening/ (pools with the swap diff reversed),
+  # out-receive/ (the hardening source with the receive release applied) and out-upstream/ (pools with the
+  # swap diff and the hardening release reversed)
   local d="$1"
   SWAP_CANISTER_ID="$id" "$d/build.sh" "$d/out" >/dev/null
   mkdir -p "$d/hardening" "$d/upstream"
   cp -r "$d/pool" "$d/hardening/pool"
   ( cd "$d/hardening" && patch -s -R -p1 < "$d/pool/SWAP-DIFF.patch" )
   HARDENING_SRC="$d/hardening/pool/src" "$d/build.sh" --hardening "$d/out-hardening" >/dev/null
+  mkdir -p "$d/receive"
+  cp -r "$d/hardening/pool" "$d/receive/pool"
+  ( cd "$d/receive" && patch -s -p1 < "$d/pool/RECEIVE.patch" )
+  HARDENING_SRC="$d/receive/pool/src" "$d/build.sh" --hardening "$d/out-receive" >/dev/null
+  for f in ckbtc.wasm icp.wasm ckbtc.wasm.gz icp.wasm.gz; do cp "$d/out-receive/hardening-$f" "$d/out/receive-$f"; done
   cp -r "$d/hardening/pool" "$d/upstream/pool"
   ( cd "$d/upstream" && patch -s -R -p1 < "$d/pool/HARDENING.patch" )
   UPSTREAM_SRC="$d/upstream/pool/src" "$d/build.sh" --upstream "$d/out-upstream" >/dev/null
@@ -67,7 +75,7 @@ recorded() { # recorded <file> [id]: the hash on the record for that file, or em
 check() { # check <copy> <label>: prints one line per comparison, returns the number that failed
   local d="$1" label="$2" bad=0 f want got
   for f in swap.wasm swap.wasm.gz swap.did hardening-ckbtc.wasm hardening-icp.wasm hardening-ckbtc.wasm.gz hardening-icp.wasm.gz \
-    upstream-ckbtc.wasm upstream-icp.wasm; do
+    receive-ckbtc.wasm receive-icp.wasm receive-ckbtc.wasm.gz receive-icp.wasm.gz upstream-ckbtc.wasm upstream-icp.wasm; do
     want="$(recorded "$f")"
     [[ -n "$want" ]] || { echo "  $label $f: no line in the record"; bad=$((bad + 1)); continue; }
     got="$(sha256sum "$d/out/$f" | cut -d' ' -f1)"
@@ -111,12 +119,12 @@ if [[ "$control" == 0 ]]; then
   echo "NOT VERIFIED: $bad1 failed in copy 1, $bad2 in copy 2, $pools_differ pool modules differ between copies"
   exit 1
 fi
-# control: copy 1 must pass; in copy 2, swap.wasm, swap.wasm.gz, the four hardening files and both upstream
-# modules must differ, and both pool modules must differ from copy 1's (swap.did is unchanged by a literal
+# control: copy 1 must pass; in copy 2, swap.wasm, swap.wasm.gz, the four hardening files, the four receive
+# files and both upstream modules must differ, and both pool modules must differ from copy 1's (swap.did is unchanged by a literal
 # inside a method body).
-if [[ "$bad1" == 0 && "$bad2" -ge 8 && "$pools_differ" == 2 ]]; then
+if [[ "$bad1" == 0 && "$bad2" -ge 12 && "$pools_differ" == 2 ]]; then
   echo "CONTROL PASSED: the copy with changed literals was refused ($bad2 record mismatches, both pool modules differ); the unchanged copy matched"
   exit 0
 fi
-echo "CONTROL FAILED: copy 1 had $bad1 mismatches, copy 2 had $bad2 (expected at least 8), $pools_differ pool modules differed (expected 2)"
+echo "CONTROL FAILED: copy 1 had $bad1 mismatches, copy 2 had $bad2 (expected at least 12), $pools_differ pool modules differed (expected 2)"
 exit 1
