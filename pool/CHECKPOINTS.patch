@@ -1,0 +1,102 @@
+diff --git a/pool/src/Main.mo b/pool/src/Main.mo
+index d82907d..bf6f323 100644
+--- a/pool/src/Main.mo
++++ b/pool/src/Main.mo
+@@ -513,6 +513,17 @@ persistent actor ZkLedger {
+   transient var transfer_vk_flat : ?Groth16Multi.FlatVk = null;
+   transient var deposit_vk_flat : ?Groth16Multi.FlatVk = null;
+   var tree_state : ?TreeState = null;
++  /// Notes per checkpoint page: the note log's ICRC-3 page (`icrc3_get_blocks` serves at most this
++  /// many blocks per call), so a client that reads the log page by page starts at a checkpoint.
++  let TREE_CHECKPOINT_PAGE : Nat64 = 512;
++  /// Tree checkpoints, keyed by page of the note log: the tree as it stood after the first commit
++  /// that reached each page, so its `next_index` lies in [page * 512, (page + 1) * 512). A client
++  /// that reads the log from page p takes the checkpoint at or below p (`note_tree_checkpoint`) and
++  /// needs only the notes from its `next_index` on to compute the root and the Merkle path of any
++  /// later note, instead of every note from the first. Written only by `commitTreeState`; a page
++  /// with no commit since this release has none, and a client then starts from a lower one or
++  /// from the empty tree. One record per 512 notes.
++  let tree_checkpoints = Map.empty<Nat64, TreeState>();
+   // ==== in-canister Poseidon Merkle frontier (single switch, default OFF) ====
+   // OFF: byte-identical legacy — the tree oracle's returned root is trusted (the
+   // counterfeit-class exposure this flag closes). ON: the ledger computes every tree
+@@ -3076,6 +3087,18 @@ persistent actor ZkLedger {
+     switch (tree_state) { case (?state) state; case null Runtime.trap("unconfigured") }
+   };
+ 
++  /// The write of a committed tree transition, at each commit that adds notes (shield, receive,
++  /// private transfer, withdrawal): sets the tree and, when it has entered a page of the note log
++  /// that has no checkpoint yet, keeps it as that page's checkpoint. Total: a map read and insert,
++  /// nothing that refuses, so a commit that reaches it completes as before.
++  func commitTreeState(next : TreeState) {
++    tree_state := ?next;
++    let page = next.next_index / TREE_CHECKPOINT_PAGE;
++    if (not Map.containsKey(tree_checkpoints, Nat64.compare, page)) {
++      Map.add(tree_checkpoints, Nat64.compare, page, next);
++    };
++  };
++
+   func frontierZeros() : [Nat] {
+     switch (zero_hashes_cache) {
+       case (?zeros) zeros;
+@@ -3616,6 +3639,15 @@ persistent actor ZkLedger {
+ 
+   public query func status() : async LedgerStatus { statusValue() };
+ 
++  /// The tree checkpoint at or below `page` of the note log (see `tree_checkpoints`), or null when
++  /// there is none (the tree then starts empty at note 0). A client checks it before use: the root
++  /// it computes from the checkpoint and the notes from `next_index` on must equal the latest
++  /// block's `note_root_after`.
++  public query func note_tree_checkpoint(page : Nat64) : async ?TreeState {
++    for ((_, state) in Map.reverseEntriesFrom(tree_checkpoints, Nat64.compare, page)) return ?state;
++    null
++  };
++
+   /// Names the values that put this pool in quarantine, so a monitoring caller can see
+   /// WHAT is wrong rather than only THAT something is. Empty when the pool is clean.
+   /// A fourth exposure site, closed. This was an UNAUTHENTICATED query returning the raw offender
+@@ -4128,7 +4160,7 @@ persistent actor ZkLedger {
+         };
+       };
+     };
+-    tree_state := ?pending.next_tree;
++    commitTreeState(pending.next_tree);
+     note_root := pending.root_after;
+     addRoot(pending.root_after);
+     appendBlock(pending.output, [], pending.anchor_before, pending.root_after, #shield);
+@@ -4922,7 +4954,7 @@ persistent actor ZkLedger {
+         };
+       };
+     };
+-    tree_state := ?pending.next_tree;
++    commitTreeState(pending.next_tree);
+     note_root := pending.root_after;
+     addRoot(pending.root_after);
+     appendBlock(pending.output, [], pending.anchor_before, pending.root_after, #shield);
+@@ -5428,7 +5460,7 @@ persistent actor ZkLedger {
+     // root, physical pool balance, and completion marker commit together.
+     addNullifier(pending.nullifier_1);
+     addNullifier(pending.nullifier_2);
+-    tree_state := ?pending.next_tree;
++    commitTreeState(pending.next_tree);
+     note_root := pending.root_after;
+     addRoot(pending.root_after);
+     commitNoteBytes(prepared.encoded_1, prepared.position_1, prepared.hash_1, pending.output_1.note_ciphertext);
+@@ -6712,7 +6744,7 @@ persistent actor ZkLedger {
+       protocol_fee_revenue += protocolShare;
+       addNullifier(args.nullifier_1);
+       addNullifier(args.nullifier_2);
+-      tree_state := ?next;
++      commitTreeState(next);
+       note_root := rootAfter;
+       addRoot(rootAfter);
+       let nullifiers = [args.nullifier_1, args.nullifier_2];
+@@ -6948,7 +6980,7 @@ persistent actor ZkLedger {
+       #set_claim_envelopes_required : Any; #get_note_shape : Any; #set_note_shape : Any;
+       #confidential_transfer : () -> TransferArgs; #pir_query_lwe : Any;
+       #claim_receive : () -> ReceiveClaimArgs; #resume_receive : Any; #receive_status : Any;
+-      #receive_account : Any;
++      #receive_account : Any; #note_tree_checkpoint : Any;
+     };
+   }) : Bool {
+     switch (msg) {

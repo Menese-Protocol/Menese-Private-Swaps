@@ -8,6 +8,8 @@
 #     recorded (the hashes `dfx canister --network ic info <pool id>` reports);
 #   - the hardening source with pool/RECEIVE.patch applied must rebuild to the receive release's module
 #     hashes recorded;
+#   - that source with pool/CHECKPOINTS.patch applied as well must rebuild to the checkpoint release's
+#     module hashes recorded;
 #   - the pool modules for SWAP_CANISTER_ID must be identical in both copies, and equal the record when it
 #     has a line for that id.
 # Neither this script nor build.sh writes MODULE-HASHES.txt.
@@ -46,7 +48,8 @@ tamper() { # tamper <file> <literal> <replacement>: the literal must occur exact
 }
 
 build() { # build <copy>: out/ (swap and pools for $id), out-hardening/ (pools with the swap diff reversed),
-  # out-receive/ (the hardening source with the receive release applied) and out-upstream/ (pools with the
+  # out-receive/ (the hardening source with the receive release applied), out-checkpoints/ (that source with
+  # the checkpoint release applied as well) and out-upstream/ (pools with the
   # swap diff and the hardening release reversed)
   local d="$1"
   SWAP_CANISTER_ID="$id" "$d/build.sh" "$d/out" >/dev/null
@@ -59,6 +62,11 @@ build() { # build <copy>: out/ (swap and pools for $id), out-hardening/ (pools w
   ( cd "$d/receive" && patch -s -p1 < "$d/pool/RECEIVE.patch" )
   HARDENING_SRC="$d/receive/pool/src" "$d/build.sh" --hardening "$d/out-receive" >/dev/null
   for f in ckbtc.wasm icp.wasm ckbtc.wasm.gz icp.wasm.gz; do cp "$d/out-receive/hardening-$f" "$d/out/receive-$f"; done
+  mkdir -p "$d/checkpoints"
+  cp -r "$d/receive/pool" "$d/checkpoints/pool"
+  ( cd "$d/checkpoints" && patch -s -p1 < "$d/pool/CHECKPOINTS.patch" )
+  HARDENING_SRC="$d/checkpoints/pool/src" "$d/build.sh" --hardening "$d/out-checkpoints" >/dev/null
+  for f in ckbtc.wasm icp.wasm ckbtc.wasm.gz icp.wasm.gz; do cp "$d/out-checkpoints/hardening-$f" "$d/out/checkpoints-$f"; done
   cp -r "$d/hardening/pool" "$d/upstream/pool"
   ( cd "$d/upstream" && patch -s -R -p1 < "$d/pool/HARDENING.patch" )
   UPSTREAM_SRC="$d/upstream/pool/src" "$d/build.sh" --upstream "$d/out-upstream" >/dev/null
@@ -75,7 +83,8 @@ recorded() { # recorded <file> [id]: the hash on the record for that file, or em
 check() { # check <copy> <label>: prints one line per comparison, returns the number that failed
   local d="$1" label="$2" bad=0 f want got
   for f in swap.wasm swap.wasm.gz swap.did hardening-ckbtc.wasm hardening-icp.wasm hardening-ckbtc.wasm.gz hardening-icp.wasm.gz \
-    receive-ckbtc.wasm receive-icp.wasm receive-ckbtc.wasm.gz receive-icp.wasm.gz upstream-ckbtc.wasm upstream-icp.wasm; do
+    receive-ckbtc.wasm receive-icp.wasm receive-ckbtc.wasm.gz receive-icp.wasm.gz \
+    checkpoints-ckbtc.wasm checkpoints-icp.wasm checkpoints-ckbtc.wasm.gz checkpoints-icp.wasm.gz upstream-ckbtc.wasm upstream-icp.wasm; do
     want="$(recorded "$f")"
     [[ -n "$want" ]] || { echo "  $label $f: no line in the record"; bad=$((bad + 1)); continue; }
     got="$(sha256sum "$d/out/$f" | cut -d' ' -f1)"
@@ -120,11 +129,11 @@ if [[ "$control" == 0 ]]; then
   exit 1
 fi
 # control: copy 1 must pass; in copy 2, swap.wasm, swap.wasm.gz, the four hardening files, the four receive
-# files and both upstream modules must differ, and both pool modules must differ from copy 1's (swap.did is unchanged by a literal
+# files, the four checkpoint files and both upstream modules must differ, and both pool modules must differ from copy 1's (swap.did is unchanged by a literal
 # inside a method body).
-if [[ "$bad1" == 0 && "$bad2" -ge 12 && "$pools_differ" == 2 ]]; then
+if [[ "$bad1" == 0 && "$bad2" -ge 16 && "$pools_differ" == 2 ]]; then
   echo "CONTROL PASSED: the copy with changed literals was refused ($bad2 record mismatches, both pool modules differ); the unchanged copy matched"
   exit 0
 fi
-echo "CONTROL FAILED: copy 1 had $bad1 mismatches, copy 2 had $bad2 (expected at least 12), $pools_differ pool modules differed (expected 2)"
+echo "CONTROL FAILED: copy 1 had $bad1 mismatches, copy 2 had $bad2 (expected at least 16), $pools_differ pool modules differed (expected 2)"
 exit 1

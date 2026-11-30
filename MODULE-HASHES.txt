@@ -20,6 +20,13 @@ ffc58dedf6e95c162311ac86b60ea7da705d17d29aa262d0b3cd1895ce7306ee  receive-ckbtc.
 e0af3bc35a3e29ec8abef45fddb5e88e1fdbd17b969ee2c267c3bfd507881d18  receive-ckbtc.wasm.gz
 01691ae556383f03f0a664cc1be850536f6bac64fa42f64a22677051b97c904a  receive-icp.wasm.gz
 
+# The pools' tree checkpoints, built from the receive release's source with pool/CHECKPOINTS.patch applied.
+# Its modules do not depend on the swap canister id.
+124c4b0af8ca33a185bddc1fcdd62a6383f4e4bd164775151a11b283dd9acbda  checkpoints-ckbtc.wasm
+824185b2839ab96b626710228bab65d64dc26f8f2189d5204adb3e9cdb1ecc7b  checkpoints-icp.wasm
+ce665aca7e540a10e46b9b5a64fa6aa195da01719d3382d01898a0545d7d4300  checkpoints-ckbtc.wasm.gz
+c90ee2069df11d1749dfb66607d28a69c24cedf03976c147747ea1d7e6412f50  checkpoints-icp.wasm.gz
+
 # The modules the two pools run today (read 2026-11-27 with `dfx canister --network ic info`):
 # the ckBTC pool and the ICP pool (sources in pool/UPSTREAM.txt). The build reproduces
 # them from the hardening source with pool/HARDENING.patch reversed as well.
