@@ -3,6 +3,12 @@
 Source of the private swap canister, the change it makes to the shielded pools, the price reporter, and
 a build that reproduces the module hashes put to the DAO's vote.
 
+The shielded pools are the Menese shielded ledgers: ICP (`3pwrb-oiaaa-aaaao-bbqba-cai`) and ckBTC
+(`g5hy5-3yaaa-aaaao-bbsea-cai`). Their source, circuits, trusted-setup ceremony and proofs are in
+[Shielded-Ledger-Hivemind](https://github.com/Menese-Protocol/Shielded-Ledger-Hivemind). The client a
+wallet uses to shield, send privately and unshield ICP is
+[shielded-icp-js](https://github.com/Menese-Protocol/shielded-icp-js).
+
 ## What it does
 
 Each shielded pool holds one ICRC token, and balances in it are notes. A swap burns notes in one pool and
