@@ -27,7 +27,14 @@ e0af3bc35a3e29ec8abef45fddb5e88e1fdbd17b969ee2c267c3bfd507881d18  receive-ckbtc.
 ce665aca7e540a10e46b9b5a64fa6aa195da01719d3382d01898a0545d7d4300  checkpoints-ckbtc.wasm.gz
 c90ee2069df11d1749dfb66607d28a69c24cedf03976c147747ea1d7e6412f50  checkpoints-icp.wasm.gz
 
-# The modules the two pools run today (read 2026-11-27 with `dfx canister --network ic info`):
+# The pools' anchor release, built from the checkpoint release's source with pool/ANCHOR.patch applied.
+# Its modules do not depend on the swap canister id.
+319536b9f962139f7d8d0c6589f8ea5d3652d091dfda55c00dc52aac71787df8  anchor-ckbtc.wasm
+fc9d0491c997c734ef3234c051d47c3fff6e3c1be23a70e087b5f8144dcbd127  anchor-icp.wasm
+d7f0c4ceb936b26f9d91f6334bcc7adcaa86209eb99c2f4a8b15a2b0f3fcdacc  anchor-ckbtc.wasm.gz
+4cd9f5277d21d34d8eed498d93e23dc2b4199463b4a2cc36e6b35599e79c170e  anchor-icp.wasm.gz
+
+# The modules the two pools ran before the hardening upgrade (read 2026-11-27 with `dfx canister --network ic info`):
 # the ckBTC pool and the ICP pool (sources in pool/UPSTREAM.txt). The build reproduces
 # them from the hardening source with pool/HARDENING.patch reversed as well.
 4c26e0669b33f03679fc9fa11e8aa06e760b4b8beccf54edf601022d8a08014b  upstream-ckbtc.wasm

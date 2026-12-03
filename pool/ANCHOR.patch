@@ -1,0 +1,33 @@
+--- a/pool/src/Main.mo
++++ b/pool/src/Main.mo
+@@ -6596,6 +6596,14 @@
+     if (not StableBlobSet.contains(historical_roots, args.anchor)) {
+       return mutation("REJECT:unknown-anchor", "NOT_CALLED");
+     };
++    // An unshield pays its public leg before it finalizes, and finalizeUnshield requires
++    // `note_root == anchor_before` (the tree it was proven against is the tree it appends to). An
++    // older root, though still historical, would pay and then never finalize, holding every later
++    // shield and transfer behind the pending intent. So an unshield must be proven against the
++    // current root: refused here before anything moves, and re-checked after every await.
++    if (isUnshield and args.anchor != note_root) {
++      return mutation("REJECT:unshield-stale-anchor", "NOT_CALLED");
++    };
+     // CONSENSUS-CRITICAL (audit F1a/F2): the two guards below — nullifier canonicity and
+     // in-transaction nullifier distinctness — are, for a LEGACY verifying key, the ONLY
+     // defenses against the non-canonical-encoding double-spend and the same-note-in-both-slots
+@@ -6700,6 +6708,7 @@
+       return mutation("REJECT:state-changed", verdict);
+     };
+     if (not StableBlobSet.contains(historical_roots, args.anchor)) return mutation("REJECT:unknown-anchor", verdict);
++    if (isUnshield and args.anchor != note_root) return mutation("REJECT:unshield-stale-anchor", verdict);
+     if (StableBlobSet.contains(spent_nullifiers, args.nullifier_1) or
+         StableBlobSet.contains(spent_nullifiers, args.nullifier_2)) {
+       return mutation("REJECT:nullifier-spent", verdict);
+@@ -6775,6 +6784,7 @@
+     if (tokenMutationPending() or epoch != startEpoch) {
+       return mutation("REJECT:state-changed", verdict);
+     };
++    if (args.anchor != note_root) return mutation("REJECT:unshield-stale-anchor", verdict);
+     if (StableBlobSet.contains(spent_nullifiers, args.nullifier_1) or
+         StableBlobSet.contains(spent_nullifiers, args.nullifier_2) or poolDebit + protocolShare > pool_value) {
+       return mutation("REJECT:state-changed", verdict);
