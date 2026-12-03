@@ -1,0 +1,392 @@
+--- a/pool/icp-overrides/ShieldedDirectory.mo
++++ b/pool/icp-overrides/ShieldedDirectory.mo
+@@ -58,7 +58,8 @@
+ 
+   // Fixed at install. A stable `let` is evaluated only on the first install; upgrades keep it.
+   let installed = switch (init) {
+-    case (?value) value;
++    // The anonymous principal is anyone's: as administrator it would let every caller adjust limits.
++    case (?value) { if (Principal.isAnonymous(value.administrator)) Runtime.trap("administrator must not be the anonymous principal"); value };
+     case null Runtime.trap("install argument required: opt record { vetkd_key_name; administrator }");
+   };
+   let key_id : VetKdKeyId = { curve = #bls12_381_g2; name = installed.vetkd_key_name };
+--- a/pool/src/Main.mo
++++ b/pool/src/Main.mo
+@@ -76,6 +76,7 @@
+     icrc1_fee : shared query () -> async Nat;
+     icrc1_decimals : shared query () -> async Nat8;
+     icrc1_balance_of : shared query ICRC2.Account -> async Nat;
++    icrc2_allowance : shared query ICRC2.AllowanceArgs -> async ICRC2.Allowance;
+   };
+   // The reply type MUST be the archive-aware one declared below. ICRC2.GetBlocksResult carries only
+   // { log_length; blocks } — no archived_blocks — and Candid silently drops record fields the
+@@ -702,6 +703,18 @@
+     fail_budget = 4;
+   };
+   var proof_gate : ProofGate.Gate = ProofGate.newGate(0);
++  // ---- the proof lanes (release B) ----
++  // A free proof is checked in one of two lanes. The OWN lane is for a caller with standing: a
++  // principal whose last operation in this pool committed (money moved, so it holds or held real
++  // value here), or, for a deposit, a principal whose approval to the pool already covers the
++  // deposit. A failed proof in the own lane takes that standing away until the principal commits
++  // again, so each failure there costs its sender a real operation. The SHARED lane is everyone
++  // else, under the global failure budget. The own lane has its own window cap, so its failures
++  // stay bounded in cycles. No proof-of-work is asked in either lane.
++  let proven_callers = Map.empty<Principal, Nat64>();   // principal -> time its standing was set
++  let lane_failed = Map.empty<Principal, Nat64>();      // principal -> time of its own-lane failure
++  var own_lane_gate : ProofGate.Gate = ProofGate.newGate(0);
++  var own_lane_failures_total : Nat = 0;
+   var proof_paid_checks : Nat = 0;
+   var proof_cycles_accepted : Nat = 0;
+   /// failed proof verifications since install (kept from the cool-down it replaced)
+@@ -2285,7 +2298,12 @@
+       case (#absent) {
+         pending_unshield := null;
+         pending_unshield_prepared := null;
+-        if (pending_unshield_prepaid_debit > 0) { pending_unshield_prepaid_debit := 0 };
++        // Nothing was paid, so nothing was earned: the prepaid reservation goes back to the
++        // caller, exactly as the cancel path refunds it.
++        if (pending_unshield_prepaid_debit > 0) {
++          creditPrepaid(current.caller, pending_unshield_prepaid_debit);
++          pending_unshield_prepaid_debit := 0;
++        };
+         pending_unshield_protocol_fee := 0;
+         refreshCertification();
+         #ok({ payout_found = false; nullifiers_burned = 0; pool_debited = 0; change_notes_lost = 0 })
+@@ -4164,6 +4182,7 @@
+     note_root := pending.root_after;
+     addRoot(pending.root_after);
+     appendBlock(pending.output, [], pending.anchor_before, pending.root_after, #shield);
++    grantStanding(pending.caller);
+     pool_value += Nat64.toNat(pending.value);
+     epoch += 1;
+     switch (StableBlobSet.put(completed_shield_intents, intentId)) {
+@@ -4594,6 +4613,7 @@
+       case (#Ok(index)) index;
+       case (#Err(#Duplicate({ duplicate_of }))) duplicate_of;
+       case (#Err(error)) {
++        learnLedgerFee(error);
+         if (deterministicNoEffectError(error) and pendingById(intentId) != null) {
+           pending_shield := null;
+           return mutation("REJECT:token:" # tokenErrorName(error) # ":no-effect", pending.verifier_outcome);
+@@ -4669,6 +4689,13 @@
+     // because the stale wording is not inert — it was read as current behaviour during review and
+     // produced the confident, wrong conclusion that salting a query path is a no-op.
+     await seedIntentPublishSalt();
++    // The own lane's claim for a deposit (see freeLane): the caller's approval to the pool must
++    // already cover the value and the ledger fee. Read only for a free call from a principal
++    // without standing that may claim it, and here, before every guard below, so the guards
++    // still run after the last await and in front of the verify.
++    let depositCovered : Bool =
++      if (Cycles.available() >= Nat64.toNat(proof_guard.verify_price) or hasStanding(caller) or not depositClaimOpen(caller) or not tokenConfigured()) false
++      else await* approvalCovers(caller, args.from_subaccount, Nat64.toNat(args.value));
+     // guard FIRST: even the already-finalized replay answer reads the completed set —
+     // exactly the state a failed audit distrusts (and contains() can trap on a corrupt
+     // slot); a guarded ledger answers with a clean reject, never a membership claim
+@@ -4717,13 +4744,12 @@
+     // In-process verify: no await, so no state can change between the guards above and the
+     // verdict — the old post-verify state-change re-check is structurally impossible to fail
+     // and is gone with the call boundary.
+-    let paid = takePaid<system>();
+-    if (not paid) {
+-      switch (freeGate(ProofGate.shieldDigest(args), args.work)) { case (?e) return mutation(e, "NOT_CALLED"); case null {} };
++    let lane : ProofLane = if (takePaid<system>()) #paid else {
++      switch (freeLane(caller, depositCovered)) { case (#lane(l)) l; case (#refused(e)) return mutation(e, "NOT_CALLED") }
+     };
+     let verdict = verifyShieldProof(args.proof_hex, inputs);
+     if (verdict != "ACCEPT") {
+-      recordFailedVerification(verdict, paid);
++      recordFailedVerification(verdict, caller, lane);
+       return mutation(verdict, verdict);
+     };
+ 
+@@ -4958,6 +4984,7 @@
+     note_root := pending.root_after;
+     addRoot(pending.root_after);
+     appendBlock(pending.output, [], pending.anchor_before, pending.root_after, #shield);
++    grantStanding(pending.caller);
+     pool_value += Nat64.toNat(pending.value);
+     protocol_fee_revenue += pending.claim_fee;
+     epoch += 1;
+@@ -5026,6 +5053,7 @@
+       case (#Ok(index)) index;
+       case (#Err(#Duplicate({ duplicate_of }))) duplicate_of;
+       case (#Err(error)) {
++        learnLedgerFeeDirect(error);
+         if (directDeterministicNoEffectError(error) and pendingReceiveById(intentId) != null) {
+           // Nothing moved: the claim is dropped and the balance stays in the receive address.
+           pending_receive := null;
+@@ -5126,10 +5154,10 @@
+       case null return mutation("REJECT:public-input-encoding", "NOT_CALLED");
+     };
+     // The free path only: no canister is a self-authenticating principal.
+-    switch (freeGate(ProofGate.receiveDigest(args), args.work)) { case (?e) return mutation(e, "NOT_CALLED"); case null {} };
++    let lane : ProofLane = switch (freeLane(caller, false)) { case (#lane(l)) l; case (#refused(e)) return mutation(e, "NOT_CALLED") };
+     let verdict = verifyShieldProof(args.proof_hex, inputs);
+     if (verdict != "ACCEPT") {
+-      recordFailedVerification(verdict, false);
++      recordFailedVerification(verdict, caller, lane);
+       return mutation(verdict, verdict);
+     };
+ 
+@@ -5284,6 +5312,18 @@
+     }
+   };
+ 
++  /// The token ledger's fee as it reports it in a BadFee answer. The pool read the fee once at
++  /// configuration and sends it with every transfer; if the ledger's fee has since changed, every
++  /// transfer would be refused until an upgrade. The answering call is still refused (BadFee moves
++  /// nothing); the next one, and required_transfer_fee, use the ledger's fee. Only the configured
++  /// token ledger's own answer sets it, the same source as the configuration read.
++  func learnLedgerFee(error : ICRC2.TransferFromError) {
++    switch (error) { case (#BadFee({ expected_fee })) { transparent_ledger_fee := expected_fee }; case _ {} };
++  };
++  func learnLedgerFeeDirect(error : ICRC2.TransferError) {
++    switch (error) { case (#BadFee({ expected_fee })) { transparent_ledger_fee := expected_fee }; case _ {} };
++  };
++
+   func directTokenErrorName(error : ICRC2.TransferError) : Text {
+     switch (error) {
+       case (#BadFee(_)) "BadFee";
+@@ -5465,6 +5505,7 @@
+     addRoot(pending.root_after);
+     commitNoteBytes(prepared.encoded_1, prepared.position_1, prepared.hash_1, pending.output_1.note_ciphertext);
+     commitNoteBytes(prepared.encoded_2, prepared.position_1 + 1, prepared.hash_2, pending.output_2.note_ciphertext);
++    grantStanding(pending.caller);
+     // The protocol share left the notes with the proof and is earned now, in the same commit as
+     // the payout: pool_value drops by the payout, the token fee and the share; revenue gains the share.
+     pool_value -= pending.pool_debit + pending_unshield_protocol_fee;
+@@ -5544,6 +5585,7 @@
+       case (#Ok(index)) index;
+       case (#Err(#Duplicate({ duplicate_of }))) duplicate_of;
+       case (#Err(error)) {
++        learnLedgerFeeDirect(error);
+         if (directDeterministicNoEffectError(error) and pendingUnshieldById(intentId) != null) {
+           // The only path that cancels an unshield intent: refund its prepaid-fee reservation.
+           if (pending_unshield_prepaid_debit > 0) {
+@@ -5905,6 +5947,7 @@
+           case (#Ok(index)) index;
+           case (#Err(#Duplicate({ duplicate_of }))) duplicate_of;
+           case (#Err(error)) {
++            learnLedgerFee(error);
+             if (deterministicNoEffectError(error) and pendingPrepaidById(intentId) != null) {
+               pending_prepaid := null;
+               return #err("REJECT:prepaid-token:" # tokenErrorName(error));
+@@ -5945,6 +5988,7 @@
+           case (#Ok(index)) index;
+           case (#Err(#Duplicate({ duplicate_of }))) duplicate_of;
+           case (#Err(error)) {
++            learnLedgerFeeDirect(error);
+             if (directDeterministicNoEffectError(error) and pendingPrepaidById(intentId) != null) {
+               refundPrepaidReservation(current);
+               pending_prepaid := null;
+@@ -6342,16 +6386,6 @@
+ 
+   func nowNs() : Nat64 { Nat64.fromNat(Int.abs(Time.now())) };
+ 
+-  func gateConfig() : ProofGate.Config {
+-    {
+-      d_base = Nat64.toNat(proof_guard.work_d_base);
+-      d_max = Nat64.toNat(proof_guard.work_d_max);
+-      step = Nat64.toNat(proof_guard.work_step);
+-      window_ns = proof_guard.work_window_s * 1_000_000_000;
+-      budget = Nat64.toNat(proof_guard.fail_budget);
+-    }
+-  };
+-
+   /// A calling canister that attached at least `verify_price` cycles is verified unconditionally,
+   /// and the cycles attached are kept. Called right before the verify, after every cheap refusal.
+   func takePaid<system>() : Bool {
+@@ -6361,33 +6395,93 @@
+     true
+   };
+ 
+-  /// The free path: refused while the window's failure budget is spent, or without enough work.
+-  func freeGate(argDigest : Blob, work : ?Blob) : ?Text {
+-    let v = ProofGate.roll(proof_gate, gateConfig(), nowNs());
+-    if (v.spent) return ?"REJECT:proof-budget-spent";
+-    let w : Blob = switch (work) { case (?b) b; case null "" };
+-    if (not ProofGate.passes(ProofGate.POOL_DOMAIN, selfPrincipal(), v.epoch, argDigest, w, v.d)) return ?"REJECT:work";
+-    null
++  // ---- the proof lanes (release B; state declared beside proof_gate) ----
++  // No proof-of-work: both lanes run with difficulty 0, whatever the work_* settings say (they are
++  // kept so the DAO function's argument type does not change, and are not read).
++  public type ProofLane = { #paid; #own; #common };
++  /// The own lane's failure cap per window, as a multiple of the shared lane's `fail_budget`.
++  transient let OWN_LANE_BUDGET_FACTOR : Nat = 4;
++
++  func laneConfig(budget : Nat) : ProofGate.Config {
++    { d_base = 0; d_max = 0; step = 1; window_ns = proof_guard.work_window_s * 1_000_000_000; budget }
++  };
++  func sharedLaneConfig() : ProofGate.Config { laneConfig(Nat64.toNat(proof_guard.fail_budget)) };
++  func ownLaneConfig() : ProofGate.Config { laneConfig(Nat64.toNat(proof_guard.fail_budget) * OWN_LANE_BUDGET_FACTOR) };
++
++  /// Standing: the caller's last operation here committed. Never the anonymous principal, which
++  /// anyone can use.
++  func hasStanding(caller : Principal) : Bool {
++    not Principal.isAnonymous(caller) and Map.get(proven_callers, Principal.compare, caller) != null
++  };
++  /// A deposit's own-lane claim: an approval that already covers it, from a principal that has
++  /// not failed in the own lane since its last commit.
++  func depositClaimOpen(caller : Principal) : Bool {
++    not Principal.isAnonymous(caller) and Map.get(lane_failed, Principal.compare, caller) == null
++  };
++
++  /// Whether `caller`'s approval to this pool (spender subaccount null, as the deposit's
++  /// transfer_from uses) covers `value` plus the ledger fee and has not expired. A failed read
++  /// is a no: the caller then takes the shared lane.
++  func approvalCovers(caller : Principal, from : ?Blob, value : Nat) : async* Bool {
++    let a = try {
++      await tokenActor().icrc2_allowance({ account = { owner = caller; subaccount = from }; spender = { owner = selfPrincipal(); subaccount = null } })
++    } catch (_) { return false };
++    switch (a.expires_at) {
++      case (?t) { if (Nat64.toNat(t) <= Int.abs(Time.now())) return false };
++      case null {};
++    };
++    a.allowance >= value + transparent_ledger_fee
+   };
+ 
+-  /// The same check without changing anything, for `inspect`.
+-  func freeGateOpen(argDigest : Blob, work : ?Blob) : Bool {
+-    let v = ProofGate.view(proof_gate, gateConfig(), nowNs());
+-    let w : Blob = switch (work) { case (?b) b; case null "" };
+-    not v.spent and ProofGate.passes(ProofGate.POOL_DOMAIN, selfPrincipal(), v.epoch, argDigest, w, v.d)
++  /// Called at every commit that moves money for `caller` (deposit, receive, private send,
++  /// withdrawal): the caller gets standing, and a past own-lane failure is forgiven.
++  func grantStanding(caller : Principal) {
++    if (Principal.isAnonymous(caller)) return;
++    Map.add(proven_callers, Principal.compare, caller, nowNs());
++    ignore Map.delete(lane_failed, Principal.compare, caller);
++  };
++
++  /// The lane a free proof is checked in, or the refusal. `depositCovered` is true only for a
++  /// deposit whose approval to the pool already covers its value and the ledger fee.
++  func freeLane(caller : Principal, depositCovered : Bool) : { #lane : ProofLane; #refused : Text } {
++    if (hasStanding(caller) or (depositCovered and depositClaimOpen(caller))) {
++      let v = ProofGate.roll(own_lane_gate, ownLaneConfig(), nowNs());
++      if (not v.spent) return #lane(#own);
++    };
++    let v = ProofGate.roll(proof_gate, sharedLaneConfig(), nowNs());
++    if (v.spent) return #refused("REJECT:proof-budget-spent");
++    #lane(#common)
++  };
++
++  /// The same choice without changing anything, for `inspect` (which cannot read an approval, so
++  /// a deposit from a principal that may claim the own lane is admitted to the method, which reads it).
++  func freeLaneOpen(caller : Principal, isDeposit : Bool) : Bool {
++    let ownOpen = not ProofGate.view(own_lane_gate, ownLaneConfig(), nowNs()).spent;
++    if (ownOpen and (hasStanding(caller) or (isDeposit and depositClaimOpen(caller)))) return true;
++    not ProofGate.view(proof_gate, sharedLaneConfig(), nowNs()).spent
+   };
+ 
+   /// Count a failed verification (any verdict but ACCEPT, except an unconfigured verifier, which
+-  /// is no one's forgery); one on the free path also advances the gate. Runs in the same message
+-  /// segment as the verify and the rejection, so the count commits with the answer.
+-  func recordFailedVerification(verdict : Text, paid : Bool) {
++  /// is no one's forgery). In the own lane the caller loses its standing until it commits again;
++  /// in the shared lane the window's budget advances. Runs in the same message segment as the
++  /// verify and the rejection, so the count commits with the answer.
++  func recordFailedVerification(verdict : Text, caller : Principal, lane : ProofLane) {
+     if (verdict == "ACCEPT" or verdict == "REJECT:unconfigured") return;
+     forged_failures_total += 1;
+-    if (not paid) ProofGate.fail(proof_gate, gateConfig());
++    switch (lane) {
++      case (#paid) {};
++      case (#own) {
++        own_lane_failures_total += 1;
++        ProofGate.fail(own_lane_gate, ownLaneConfig());
++        ignore Map.delete(proven_callers, Principal.compare, caller);
++        if (not Principal.isAnonymous(caller)) Map.add(lane_failed, Principal.compare, caller, nowNs());
++      };
++      case (#common) ProofGate.fail(proof_gate, sharedLaneConfig());
++    };
+   };
+ 
+   func proofGuardStatusValue() : ProofGuardStatus {
+-    let c = gateConfig();
++    let c = sharedLaneConfig();
+     let v = ProofGate.view(proof_gate, c, nowNs());
+     {
+       settings = proof_guard;
+@@ -6415,6 +6509,20 @@
+ 
+   public query func forged_proof_guard_status() : async ProofGuardStatus { proofGuardStatusValue() };
+ 
++  /// The own lane (release B): its window's failures and cap, how many principals hold standing,
++  /// how many lost it and have not committed since, and the own-lane failures since this release.
++  public query func proof_lane_status() : async {
++    own_failures : Nat; own_budget : Nat; own_spent : Bool; standing : Nat; lost_standing : Nat; own_failures_total : Nat;
++  } {
++    let c = ownLaneConfig();
++    let v = ProofGate.view(own_lane_gate, c, nowNs());
++    {
++      own_failures = v.failures; own_budget = c.budget; own_spent = v.spent;
++      standing = Map.size(proven_callers); lost_standing = Map.size(lane_failed);
++      own_failures_total = own_lane_failures_total;
++    }
++  };
++
+   /// Set the proof gate. Administrator only. The window, difficulty and epoch carry on; the new
+   /// limits apply from the next check.
+   public shared ({ caller }) func set_proof_guard(settings : ProofGuardSettings) : async Result<ProofGuardStatus> {
+@@ -6658,13 +6766,12 @@
+     // In-process verify: no await before the tree append, so the anchor/nullifier/turnstile
+     // guards above are still the live state when the verdict lands. The re-checks below the
+     // old verifier await collapse into the post-tree-append re-checks that remain.
+-    let paid = takePaid<system>();
+-    if (not paid) {
+-      switch (freeGate(ProofGate.transferDigest(args), args.work)) { case (?e) return mutation(e, "NOT_CALLED"); case null {} };
++    let lane : ProofLane = if (takePaid<system>()) #paid else {
++      switch (freeLane(caller, false)) { case (#lane(l)) l; case (#refused(e)) return mutation(e, "NOT_CALLED") }
+     };
+     let verdict = verifyTransferProof(args.proof_hex, inputs);
+     if (verdict != "ACCEPT") {
+-      recordFailedVerification(verdict, paid);
++      recordFailedVerification(verdict, caller, lane);
+       return mutation(verdict, verdict);
+     };
+ 
+@@ -6759,6 +6866,7 @@
+       let nullifiers = [args.nullifier_1, args.nullifier_2];
+       appendBlock(args.output_1, nullifiers, args.anchor, rootAfter, #confidential_transfer);
+       appendBlock(args.output_2, nullifiers, args.anchor, rootAfter, #confidential_transfer);
++      grantStanding(caller);
+       switch (args.claim_envelope) {
+         case (?envelope) {
+           switch (StableLog.append(claim_log, claimRecordBytes(claimPosition, Time.now(), envelope))) {
+@@ -6985,7 +7093,7 @@
+       #dao_resume_shield : Any; #dao_resume_unshield : Any; #dao_resume_prepaid : Any;
+       #validate_dao_resume_shield : Any; #validate_dao_resume_unshield : Any;
+       #validate_dao_resume_prepaid : Any; #protocol_fee_sweep : Any; #protocol_treasury_withdraw : Any;
+-      #forged_proof_guard_status : Any; #set_proof_guard : Any; #dao_set_proof_guard : Any;
++      #forged_proof_guard_status : Any; #proof_lane_status : Any; #set_proof_guard : Any; #dao_set_proof_guard : Any;
+       #validate_dao_set_proof_guard : Any; #claim_envelopes : Any; #claim_status : Any;
+       #set_claim_envelopes_required : Any; #get_note_shape : Any; #set_note_shape : Any;
+       #confidential_transfer : () -> TransferArgs; #pir_query_lwe : Any;
+@@ -7011,11 +7119,11 @@
+       case (#resume_shield _ or #resume_unshield _ or #resume_prepaid _ or #prepaid_fee_deposit _ or
+         #prepaid_fee_withdraw _) arg.size() <= FIXED_ARG_BYTES;
+       // ingress carries no cycles, so these are always on the free path
+-      case (#shield(f)) { arg.size() <= shieldArgBytes() and (do { let a = f(); freeGateOpen(ProofGate.shieldDigest(a), a.work) }) };
+-      case (#confidential_transfer(f)) { arg.size() <= transferArgBytes() and (do { let a = f(); freeGateOpen(ProofGate.transferDigest(a), a.work) }) };
++      case (#shield(f)) { arg.size() <= shieldArgBytes() and (do { ignore f(); freeLaneOpen(caller, true) }) };
++      case (#confidential_transfer(f)) { arg.size() <= transferArgBytes() and (do { ignore f(); freeLaneOpen(caller, false) }) };
+       // only the key's own principal, which no canister can be, so always the free path
+       case (#claim_receive(f)) {
+-        arg.size() <= receiveArgBytes() and (do { let a = f(); isReceiveKeyHolder(caller, a.public_key) and freeGateOpen(ProofGate.receiveDigest(a), a.work) })
++        arg.size() <= receiveArgBytes() and (do { let a = f(); isReceiveKeyHolder(caller, a.public_key) and freeLaneOpen(caller, false) })
+       };
+       case (#resume_receive _) arg.size() <= FIXED_ARG_BYTES and (isAdministrator(caller) or receiveResumeOpen());
+       case _ false;
+--- a/pool/src/ShieldedDirectory.mo
++++ b/pool/src/ShieldedDirectory.mo
+@@ -63,7 +63,8 @@
+ 
+   // Fixed at install. A stable `let` is evaluated only on the first install; upgrades keep it.
+   let installed = switch (init) {
+-    case (?value) value;
++    // The anonymous principal is anyone's: as administrator it would let every caller adjust limits.
++    case (?value) { if (Principal.isAnonymous(value.administrator)) Runtime.trap("administrator must not be the anonymous principal"); value };
+     case null Runtime.trap("install argument required: opt record { vetkd_key_name; administrator }");
+   };
+   let key_id : VetKdKeyId = { curve = #bls12_381_g2; name = installed.vetkd_key_name };

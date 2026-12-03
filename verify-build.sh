@@ -11,6 +11,7 @@
 #   - that source with pool/CHECKPOINTS.patch applied as well must rebuild to the checkpoint release's
 #     module hashes recorded;
 #   - that source with pool/ANCHOR.patch applied as well must rebuild to the anchor release's module
+#   - that source with pool/LANES.patch applied as well must rebuild to the proof-lane release's module
 #     hashes recorded;
 #   - the pool modules for SWAP_CANISTER_ID must be identical in both copies, and equal the record when it
 #     has a line for that id.
@@ -74,6 +75,11 @@ build() { # build <copy>: out/ (swap and pools for $id), out-hardening/ (pools w
   ( cd "$d/anchor" && patch -s -p1 < "$d/pool/ANCHOR.patch" )
   HARDENING_SRC="$d/anchor/pool/src" "$d/build.sh" --hardening "$d/out-anchor" >/dev/null
   for f in ckbtc.wasm icp.wasm ckbtc.wasm.gz icp.wasm.gz; do cp "$d/out-anchor/hardening-$f" "$d/out/anchor-$f"; done
+  mkdir -p "$d/lanes"
+  cp -r "$d/anchor/pool" "$d/lanes/pool"
+  ( cd "$d/lanes" && patch -s -p1 < "$d/pool/LANES.patch" )
+  HARDENING_SRC="$d/lanes/pool/src" "$d/build.sh" --hardening "$d/out-lanes" >/dev/null
+  for f in ckbtc.wasm icp.wasm ckbtc.wasm.gz icp.wasm.gz; do cp "$d/out-lanes/hardening-$f" "$d/out/lanes-$f"; done
   cp -r "$d/hardening/pool" "$d/upstream/pool"
   ( cd "$d/upstream" && patch -s -R -p1 < "$d/pool/HARDENING.patch" )
   UPSTREAM_SRC="$d/upstream/pool/src" "$d/build.sh" --upstream "$d/out-upstream" >/dev/null
@@ -92,7 +98,8 @@ check() { # check <copy> <label>: prints one line per comparison, returns the nu
   for f in swap.wasm swap.wasm.gz swap.did hardening-ckbtc.wasm hardening-icp.wasm hardening-ckbtc.wasm.gz hardening-icp.wasm.gz \
     receive-ckbtc.wasm receive-icp.wasm receive-ckbtc.wasm.gz receive-icp.wasm.gz \
     checkpoints-ckbtc.wasm checkpoints-icp.wasm checkpoints-ckbtc.wasm.gz checkpoints-icp.wasm.gz \
-    anchor-ckbtc.wasm anchor-icp.wasm anchor-ckbtc.wasm.gz anchor-icp.wasm.gz upstream-ckbtc.wasm upstream-icp.wasm; do
+    anchor-ckbtc.wasm anchor-icp.wasm anchor-ckbtc.wasm.gz anchor-icp.wasm.gz \
+    lanes-ckbtc.wasm lanes-icp.wasm lanes-ckbtc.wasm.gz lanes-icp.wasm.gz upstream-ckbtc.wasm upstream-icp.wasm; do
     want="$(recorded "$f")"
     [[ -n "$want" ]] || { echo "  $label $f: no line in the record"; bad=$((bad + 1)); continue; }
     got="$(sha256sum "$d/out/$f" | cut -d' ' -f1)"
@@ -137,11 +144,11 @@ if [[ "$control" == 0 ]]; then
   exit 1
 fi
 # control: copy 1 must pass; in copy 2, swap.wasm, swap.wasm.gz, the four hardening files, the four receive
-# files, the four checkpoint files, the four anchor files and both upstream modules must differ, and both pool modules must differ from copy 1's (swap.did is unchanged by a literal
+# files, the four checkpoint files, the four anchor files, the four proof-lane files and both upstream modules must differ, and both pool modules must differ from copy 1's (swap.did is unchanged by a literal
 # inside a method body).
-if [[ "$bad1" == 0 && "$bad2" -ge 20 && "$pools_differ" == 2 ]]; then
+if [[ "$bad1" == 0 && "$bad2" -ge 24 && "$pools_differ" == 2 ]]; then
   echo "CONTROL PASSED: the copy with changed literals was refused ($bad2 record mismatches, both pool modules differ); the unchanged copy matched"
   exit 0
 fi
-echo "CONTROL FAILED: copy 1 had $bad1 mismatches, copy 2 had $bad2 (expected at least 20), $pools_differ pool modules differed (expected 2)"
+echo "CONTROL FAILED: copy 1 had $bad1 mismatches, copy 2 had $bad2 (expected at least 24), $pools_differ pool modules differed (expected 2)"
 exit 1

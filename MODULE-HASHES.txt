@@ -34,6 +34,13 @@ fc9d0491c997c734ef3234c051d47c3fff6e3c1be23a70e087b5f8144dcbd127  anchor-icp.was
 d7f0c4ceb936b26f9d91f6334bcc7adcaa86209eb99c2f4a8b15a2b0f3fcdacc  anchor-ckbtc.wasm.gz
 4cd9f5277d21d34d8eed498d93e23dc2b4199463b4a2cc36e6b35599e79c170e  anchor-icp.wasm.gz
 
+# The pools' proof-lane release, built from the anchor release's source with pool/LANES.patch applied.
+# Its modules do not depend on the swap canister id.
+b6c17b145058cd09ab2b077fc5b7caecbbaac00dd315bb61acf03223a30b2e62  lanes-ckbtc.wasm
+e4a3f79163f9a51bb563a71f1aef5ebf20039cfc67f18a10c88998ecdb73335e  lanes-icp.wasm
+1919ec1c318a82baac62f2adb9d31da3587d044de010067079f961a6bb305a92  lanes-ckbtc.wasm.gz
+f19f48896aa486a289656019e0373291ecf4f392441e10e3a7318b599fdb8caa  lanes-icp.wasm.gz
+
 # The modules the two pools ran before the hardening upgrade (read 2026-11-27 with `dfx canister --network ic info`):
 # the ckBTC pool and the ICP pool (sources in pool/UPSTREAM.txt). The build reproduces
 # them from the hardening source with pool/HARDENING.patch reversed as well.
