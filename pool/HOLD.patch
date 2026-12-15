@@ -1,0 +1,111 @@
+--- a/pool/src/Main.mo
++++ b/pool/src/Main.mo
+@@ -2843,6 +2843,12 @@
+   /// Fail-closed rejection for every state-mutating endpoint while the guard is set.
+   /// Audit failures keep their exact legacy string; a tree-frontier/oracle mismatch
+   /// (set only while the frontier flag is ON) carries its own prefix.
++  /// The pool is on hold: every call that deposits, sends, claims, withdraws or resumes is answered
++  /// with this message before it reads or changes anything. Balances, notes and fees stay as they
++  /// are, and every read keeps working. A later release lifts the hold by answering null here. This
++  /// is a function and not a stored value, so an upgrade always takes the new release's answer.
++  func holdRejection() : ?Text { ?"REJECT:pool-on-hold" };
++
+   func guardRejection() : ?Text {
+     switch (guard_code) {
+       case (?code) {
+@@ -4680,6 +4686,7 @@
+   };
+ 
+   public shared ({ caller }) func shield(args : DepositArgs) : async MutationResult {
++    switch (holdRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     // Seed the publish salt on an update path — queries cannot seed one, so it has to happen
+     // here. REG-4: this comment used to end "an unseeded salt makes publishedIntentId fall through
+     // to the raw handle, leaving the oracle open". That stopped being true at a3b82b3, which made
+@@ -4852,6 +4859,7 @@
+   public shared ({ caller }) func resume_shield() : async MutationResult { await* resumeShieldBy(caller) };
+ 
+   func resumeShieldBy(caller : Principal) : async* MutationResult {
++    switch (holdRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     // Blocking resume while guarded is fund-safe: the pending intent is stable and
+     // reconcile-by-memo is dedup-window-independent, so finalization only WAITS for
+     // guard-clear + green re-audit (Main.mo ledger_tip_before design).
+@@ -5099,6 +5107,7 @@
+   /// Turn the balance of the receive address of `public_key` into the note given. Only the key's
+   /// self-authenticating principal may call. See the section comment above.
+   public shared ({ caller }) func claim_receive(args : ReceiveClaimArgs) : async MutationResult {
++    switch (holdRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     await seedIntentPublishSalt();
+     switch (guardRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     if (not configured()) return mutation("REJECT:unconfigured", "NOT_CALLED");
+@@ -5254,6 +5263,7 @@
+   /// at most once per RECEIVE_RESUME_INTERVAL_NS; the administrator at any time. The claim's
+   /// effect was fixed when it was created, so whoever resumes it can only finish it.
+   public shared ({ caller }) func resume_receive() : async MutationResult {
++    switch (holdRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     switch (guardRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     let pending = switch (pending_receive) {
+       case (?value) value;
+@@ -5663,6 +5673,7 @@
+   public shared ({ caller }) func resume_unshield() : async MutationResult { await* resumeUnshieldBy(caller) };
+ 
+   func resumeUnshieldBy(caller : Principal) : async* MutationResult {
++    switch (holdRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     switch (guardRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     let pending = switch (pending_unshield) {
+       case (?value) value;
+@@ -6048,6 +6059,7 @@
+   /// rail: allowance pull with memo = intent id, exact-block observation, completed-intent
+   /// replay answers, and a stable pending intent recoverable past the dedup window.
+   public shared ({ caller }) func prepaid_fee_deposit(args : PrepaidDepositArgs) : async Result<Nat> {
++    switch (holdRejection()) { case (?message) return #err(message); case null {} };
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+     if (not prepaid_fee_enabled) return #err("REJECT:prepaid-fee-disabled");
+     if (not tokenConfigured()) return #err("REJECT:token-unconfigured");
+@@ -6095,6 +6107,7 @@
+   /// failure refunds it. Available regardless of the enable flag — disabling the mechanism
+   /// must never strand deposited balances.
+   public shared ({ caller }) func prepaid_fee_withdraw(amount : Nat64, createdAt : Nat64) : async Result<Nat> {
++    switch (holdRejection()) { case (?message) return #err(message); case null {} };
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+     if (not tokenConfigured()) return #err("REJECT:token-unconfigured");
+     if (pending_prepaid != null) return #err("REJECT:pending-prepaid-mutation");
+@@ -6105,6 +6118,7 @@
+   /// Pay collected fee revenue out to an account the administrator chooses. Administrator only; the
+   /// same payout rail as user withdrawals, so revenue is never trapped either.
+   public shared ({ caller }) func prepaid_fee_collect(amount : Nat64, to : ICRC2.Account, createdAt : Nat64) : async Result<Nat> {
++    switch (holdRejection()) { case (?message) return #err(message); case null {} };
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+     if (not isAdministrator(caller)) return #err("REJECT:not-administrator");
+     if (not tokenConfigured()) return #err("REJECT:token-unconfigured");
+@@ -6189,6 +6203,7 @@
+   public shared ({ caller }) func resume_prepaid() : async Result<Nat> { await* resumePrepaidBy(caller) };
+ 
+   func resumePrepaidBy(caller : Principal) : async* Result<Nat> {
++    switch (holdRejection()) { case (?message) return #err(message); case null {} };
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+     let pending = switch (pending_prepaid) {
+       case (?value) value;
+@@ -6358,6 +6373,7 @@
+   /// rail (memo = intent id, block-verified, resumable through resume_prepaid). Sweep in batches:
+   /// each sweep is one public token transfer that shows only a total.
+   public shared ({ caller }) func protocol_fee_sweep(amount : Nat64, createdAt : Nat64) : async Result<Nat> {
++    switch (holdRejection()) { case (?message) return #err(message); case null {} };
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+     if (not mayCollectProtocolFees(caller)) return #err("REJECT:not-administrator");
+     if (not tokenConfigured()) return #err("REJECT:token-unconfigured");
+@@ -6369,6 +6385,7 @@
+   /// Pay `amount` out of the treasury to the recipient fixed by set_protocol_fee. The
+   /// administrator or the recipient's owner; same rail and reservation discipline as the sweep.
+   public shared ({ caller }) func protocol_treasury_withdraw(amount : Nat64, createdAt : Nat64) : async Result<Nat> {
++    switch (holdRejection()) { case (?message) return #err(message); case null {} };
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+     if (not mayCollectProtocolFees(caller)) return #err("REJECT:not-administrator");
+     if (not tokenConfigured()) return #err("REJECT:token-unconfigured");
+@@ -6607,6 +6624,7 @@
+   };
+ 
+   public shared ({ caller }) func confidential_transfer(args : TransferArgs) : async MutationResult {
++    switch (holdRejection()) { case (?message) return mutation(message, "NOT_CALLED"); case null {} };
+     // Seed the publish salt on an update path — queries cannot seed one, so it has to happen
+     // here. REG-4: this comment used to end "an unseeded salt makes publishedIntentId fall through
+     // to the raw handle, leaving the oracle open". That stopped being true at a3b82b3, which made

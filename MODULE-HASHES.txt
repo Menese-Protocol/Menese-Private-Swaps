@@ -40,6 +40,11 @@ b6c17b145058cd09ab2b077fc5b7caecbbaac00dd315bb61acf03223a30b2e62  lanes-ckbtc.wa
 e4a3f79163f9a51bb563a71f1aef5ebf20039cfc67f18a10c88998ecdb73335e  lanes-icp.wasm
 1919ec1c318a82baac62f2adb9d31da3587d044de010067079f961a6bb305a92  lanes-ckbtc.wasm.gz
 f19f48896aa486a289656019e0373291ecf4f392441e10e3a7318b599fdb8caa  lanes-icp.wasm.gz
+# The pools' hold release, built from the proof-lane release's source with pool/HOLD.patch applied.
+6588f0eea551c59177fa5710d09d13e26b2a3c42f25f02d53bbc5ed2de745cb4  hold-ckbtc.wasm
+2162f3f7edf6590db989e4dfa8662ec088d0b24dd97693106e6ab1eaaf546d26  hold-icp.wasm
+8ed4c003ed3ec5f3bb633933dc392c7831459a6c15d9a03aa589b56449727115  hold-ckbtc.wasm.gz
+95beed1426de600e935ffb0cc7a1e756197e7d7eefd7f3a69bb71f78001f01a9  hold-icp.wasm.gz
 
 # The modules the two pools ran before the hardening upgrade (read 2026-11-27 with `dfx canister --network ic info`):
 # the ckBTC pool and the ICP pool (sources in pool/UPSTREAM.txt). The build reproduces

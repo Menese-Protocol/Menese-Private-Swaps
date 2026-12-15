@@ -238,6 +238,15 @@ Other changes.
 
 The circuits and their keys, the notes, the tree, and every other method are unchanged.
 
+### The pools' hold release
+
+`pool/HOLD.patch` applies on top of the proof-lane release.
+
+While this release is installed, every call that deposits, claims, sends privately, withdraws, resumes or
+moves fees is answered with `REJECT:pool-on-hold` before it reads or changes anything. Balances, notes, the
+tree and the fees stay as they are, and every read keeps working. `holdRejection` is a function and not a
+stored value, so a later release lifts the hold by answering null there.
+
 ## Settings
 
 Every setting changes only through `dao_*` methods, which refuse every caller except the SNS governance
@@ -257,6 +266,7 @@ paused and prices nothing until a DAO proposal opens it.
 | `pool/CHECKPOINTS.patch` | The pools' tree checkpoints, against the receive release |
 | `pool/ANCHOR.patch` | The pools' anchor release, against the checkpoint release |
 | `pool/LANES.patch` | The pools' proof-lane release, against the anchor release |
+| `pool/HOLD.patch` | The pools' hold release, against the proof-lane release |
 | `pool/test/` | `ProofGateTest.mo` (run with `moc -r`) and its mutant runner |
 | `pool/UPSTREAM.txt` | The live pool modules that source rebuilds to |
 | `reporter/` | The price reporter (Rust) and its hosting requirements (`HOSTING.md`) |
